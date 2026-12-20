@@ -1,0 +1,13 @@
+# Local binaries and runtime state
+.bin/
+.env
+.env.*
+!.env.example
+*.token
+data/
+.DS_Store
+
+# Go build artifacts
+/scrt
+/openbao-2fa
+coverage.out
