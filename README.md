@@ -121,3 +121,29 @@ Approval channels are decoupled behind [`approval.Strategy`](internal/approval/s
 2. Register `<name>.NewProvider()` in `registeredProviders()` in [`cmd/scrt/main.go`](cmd/scrt/main.go).
 
 Multiple configured strategies run simultaneously via `approval.Multi`—notifications fan out concurrently to every active channel, and an owner decision from any channel authorizes or revokes the request in OpenBao.
+
+---
+
+## Connecting LLM Agents via Server-Side MCP (`/mcp`) — Zero Secrets in LLM Logs
+
+`scrt serve` exposes a zero-install **Streamable HTTP MCP** endpoint at `/mcp` alongside `/v1/*`:
+
+```json
+{
+  "mcpServers": {
+    "secrets": {
+      "url": "https://openbao-2fa.fibe.live/mcp",
+      "headers": {
+        "Authorization": "Bearer <SCOPED_BAO_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+It exposes two minimal tools designed so **plaintext secret values never enter LLM provider logs**:
+
+1. **`secret_list(path?, reason?)`** — Lists available secret names/folders (never values).
+2. **`secret_prepare(path, reason, env_name?, field?, upper?)`** —
+   - Instant if in-scope; pauses inside the single tool call for owner 2FA approval if out-of-scope (waking in `0ms` on Approve/Deny).
+   - Never returns secret values; returns single-use (`num_uses=1`) `curl` commands targeting `/unwrap/dotenv`, `/unwrap/sh`, and `/unwrap/raw` so the agent injects secrets directly into `.env`, a child process's environment, or `stdin`, burning the token immediately on first read.

@@ -429,18 +429,38 @@ path "%s/metadata/*" {
 
 func buildScopedPolicyHCL(paths, caps []string) string {
 	quotedCaps := quoteList(caps)
-	var sb strings.Builder
-	for i, p := range paths {
+	hasList := false
+	for _, c := range caps {
+		if strings.TrimSpace(c) == "list" {
+			hasList = true
+			break
+		}
+	}
+	metaCaps := quoteList(intersectOrDefault(caps, []string{"read", "list"}, []string{"list"}))
+
+	var blocks []string
+	seen := make(map[string]bool)
+	for _, p := range paths {
 		clean := strings.TrimPrefix(strings.TrimSpace(p), "/")
-		if clean == "" {
+		if clean == "" || seen[clean] {
 			continue
 		}
-		if i > 0 {
-			sb.WriteString("\n\n")
+		seen[clean] = true
+		blocks = append(blocks, fmt.Sprintf("path %q {\n  capabilities = [%s]\n}", clean, quotedCaps))
+
+		// In KV v2, listing secrets under "<mount>/data/<prefix>" hits "<mount>/metadata/<prefix>".
+		// Automatically mirror list/read scope onto metadata so in-scope secret_list works directly.
+		if hasList {
+			if mount, rest, ok := strings.Cut(clean, "/data/"); ok && mount != "" {
+				metaPath := mount + "/metadata/" + rest
+				if !seen[metaPath] {
+					seen[metaPath] = true
+					blocks = append(blocks, fmt.Sprintf("path %q {\n  capabilities = [%s]\n}", metaPath, metaCaps))
+				}
+			}
 		}
-		fmt.Fprintf(&sb, "path %q {\n  capabilities = [%s]\n}", clean, quotedCaps)
 	}
-	return sb.String()
+	return strings.Join(blocks, "\n\n")
 }
 
 func quoteList(items []string) string {

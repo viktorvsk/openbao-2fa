@@ -18,7 +18,9 @@ import (
 	logstrategy "github.com/viktorvsk/openbao-2fa/internal/approval/log"
 	"github.com/viktorvsk/openbao-2fa/internal/approval/telegram"
 	"github.com/viktorvsk/openbao-2fa/internal/bao"
+	"github.com/viktorvsk/openbao-2fa/internal/mcp"
 	"github.com/viktorvsk/openbao-2fa/internal/proxy"
+	"github.com/viktorvsk/openbao-2fa/internal/unwrap"
 )
 
 func main() {
@@ -89,6 +91,7 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listenAddr := fs.String("listen", envOrDefault("SCRT_LISTEN_ADDR", ":8080"), "HTTP listen address")
 	baoAddr := fs.String("bao-addr", envOrDefault("BAO_ADDR", "http://127.0.0.1:8200"), "Upstream OpenBao server URL")
+	publicURL := fs.String("public-url", os.Getenv("SCRT_PUBLIC_URL"), "Optional public base URL for MCP unwrap commands (auto-detected from request headers when empty)")
 	approverToken := fs.String("approver-token", os.Getenv("BAO_APPROVER_TOKEN"), "Owner approver token from 'scrt bootstrap'")
 	bootstrapAdminToken := fs.String("bootstrap-admin-token", firstNonEmpty(os.Getenv("BAO_BOOTSTRAP_ADMIN_TOKEN"), os.Getenv("BAO_DEV_ROOT_TOKEN_ID")), "Optional admin/root token to auto-bootstrap OpenBao on startup when BAO_APPROVER_TOKEN is unset")
 	bootstrapKVMount := fs.String("bootstrap-kv-mount", envOrDefault("BAO_KV_MOUNT", "secret"), "KV v2 mount path when auto-bootstrapping")
@@ -154,6 +157,7 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	}
 
 	composite := approval.NewMulti(logger, activeStrategies...)
+	broker := approval.NewBroker()
 
 	proxyHandler, err := proxy.New(proxy.Config{
 		UpstreamAddr:  *baoAddr,
@@ -166,16 +170,33 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 		return err
 	}
 
+	mcpHandler := mcp.NewServer(mcp.Config{
+		UpstreamAddr: *baoAddr,
+		PublicURL:    *publicURL,
+		KVMount:      *bootstrapKVMount,
+		Approver:     approver,
+		Strategy:     composite,
+		Broker:       broker,
+		Logger:       logger,
+	})
+	unwrapHandler := unwrap.NewHandler(*baoAddr)
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/mcp/", mcpHandler)
+	mux.Handle("/unwrap/", unwrapHandler)
+	mux.Handle("/", proxyHandler)
+
 	go func() {
-		_ = composite.Run(ctx, approval.DecisionHandler{
+		_ = composite.Run(ctx, broker.WrapHandler(approval.DecisionHandler{
 			Approve: approver.AuthorizeControlGroup,
 			Deny:    approver.DenyControlGroup,
-		})
+		}))
 	}()
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
-		Handler:           proxyHandler,
+		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
