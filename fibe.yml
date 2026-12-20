@@ -4,8 +4,9 @@ services:
     command:
       - server
       - -dev
-      - -dev-root-token-id=${BAO_ROOT_TOKEN:-change-me-root-token}
       - -dev-listen-address=0.0.0.0:8200
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: ""
     expose:
       - "8200"
 
@@ -18,12 +19,13 @@ services:
       - openbao
     environment:
       BAO_ADDR: http://openbao:8200
-      BAO_APPROVER_TOKEN: ${BAO_APPROVER_TOKEN:-}
-      BAO_BOOTSTRAP_ADMIN_TOKEN: ${BAO_ROOT_TOKEN:-change-me-root-token}
-      SCRT_REQUIRE_REASON: ${SCRT_REQUIRE_REASON:-false}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
-      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      BAO_APPROVER_TOKEN: ""
+      BAO_BOOTSTRAP_ADMIN_TOKEN: ""
+      BAO_DEV_ROOT_TOKEN_ID: ""
+      SCRT_REQUIRE_REASON: "false"
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
+      TELEGRAM_ALLOWED_USER_IDS: ""
     labels:
       fibe.gg/repo_url: https://github.com/viktorvsk/openbao-2fa
       fibe.gg/branch: main

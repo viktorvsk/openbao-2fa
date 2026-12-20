@@ -90,7 +90,7 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	listenAddr := fs.String("listen", envOrDefault("SCRT_LISTEN_ADDR", ":8080"), "HTTP listen address")
 	baoAddr := fs.String("bao-addr", envOrDefault("BAO_ADDR", "http://127.0.0.1:8200"), "Upstream OpenBao server URL")
 	approverToken := fs.String("approver-token", os.Getenv("BAO_APPROVER_TOKEN"), "Owner approver token from 'scrt bootstrap'")
-	bootstrapAdminToken := fs.String("bootstrap-admin-token", os.Getenv("BAO_BOOTSTRAP_ADMIN_TOKEN"), "Optional admin/root token to auto-bootstrap OpenBao on startup when BAO_APPROVER_TOKEN is unset")
+	bootstrapAdminToken := fs.String("bootstrap-admin-token", firstNonEmpty(os.Getenv("BAO_BOOTSTRAP_ADMIN_TOKEN"), os.Getenv("BAO_DEV_ROOT_TOKEN_ID")), "Optional admin/root token to auto-bootstrap OpenBao on startup when BAO_APPROVER_TOKEN is unset")
 	bootstrapKVMount := fs.String("bootstrap-kv-mount", envOrDefault("BAO_KV_MOUNT", "secret"), "KV v2 mount path when auto-bootstrapping")
 	bootstrapWrapTTL := fs.String("bootstrap-wrap-ttl", envOrDefault("BAO_CG_WRAP_TTL", "10m"), "Control Group wrap TTL when auto-bootstrapping")
 	requireReason := fs.Bool("require-reason", envBool("SCRT_REQUIRE_REASON"), "Reject out-of-scope requests missing X-Reason header")
