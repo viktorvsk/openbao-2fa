@@ -3,7 +3,7 @@ OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 ARCH := $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 BAO_BIN := .bin/bao
 
-.PHONY: build test fetch-bao dev-bao clean
+.PHONY: build test fetch-bao dev-bao ios-test clean
 
 build:
 	go build -o scrt ./cmd/scrt
@@ -25,5 +25,9 @@ dev-bao:
 test:
 	go test -v -race ./...
 
+ios-test:
+	@SIM_ID=$$(xcrun simctl list devices available -j | jq -r '.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | contains("iPhone")) | .udid' | head -n 1); \
+	xcodebuild -project apple/Scrt.xcodeproj -scheme Scrt -destination "platform=iOS Simulator,id=$$SIM_ID" test
+
 clean:
-	rm -rf scrt .bin coverage.out
+	rm -rf scrt .bin coverage.out apple/DerivedData

@@ -147,3 +147,58 @@ It exposes two minimal tools designed so **plaintext secret values never enter L
 2. **`secret_prepare(path, reason, env_name?, field?, upper?)`** —
    - Instant if in-scope; pauses inside the single tool call for owner 2FA approval if out-of-scope (waking in `0ms` on Approve/Deny).
    - Never returns secret values; returns single-use (`num_uses=1`) `curl` commands targeting `/unwrap/dotenv`, `/unwrap/sh`, and `/unwrap/raw` so the agent injects secrets directly into `.env`, a child process's environment, or `stdin`, burning the token immediately on first read.
+
+---
+
+## Native iOS Client (`apple/Scrt.xcodeproj`) & Owner-Only Telegram Login
+
+`apple/Scrt.xcodeproj` is a native SwiftUI iOS client (simplified Passwords.app workflow) for OpenBao KV v2:
+
+- **Unseal Screen:** Automatically checks `GET /v1/sys/seal-status` (unauthenticated) and lets you submit Shamir unseal shares (`POST /v1/sys/unseal`) with live share progress if OpenBao restarts sealed.
+- **Owner-Only Telegram Login (30-day KV-Admin token):**
+  - Tap **Sign in with Telegram** in the app → `scrt` sends an approval card strictly to `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_IDS` with a 6-character verify code (`K7M-9P2`). Approving mints a non-renewable **30-day `scrt-kv-admin` token** wrapped inside a single-use 2-minute cubbyhole token that the iOS app unwraps directly.
+  - Or send `/login` directly to your Telegram bot to receive a 2-minute single-use `Open in scrt App` deep link (`https://<host>/pair#<wrap_token>`, using a URL `#fragment` so the token never hits server logs).
+- **Security & Convenience:** Device-only iOS Keychain storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), Face ID / Passcode App Lock, local-only clipboard auto-expiration, sensitive-field masking, `.env` import/copy, cryptographically secure password & passphrase generator, and a Settings shortcut to OpenBao's native `/ui/`.
+
+To run or archive for TestFlight:
+
+```bash
+open apple/Scrt.xcodeproj
+```
+
+---
+
+## Asymmetric Encrypted Backups & Restore (`scrt backup`)
+
+`scrt` includes zero-dependency **X25519 + HKDF-SHA256 + AES-256-GCM** encrypted backups so you can export your entire OpenBao vault at any time using only a **public key**, and restore it only with your separately stored **private key**:
+
+```bash
+# 1. Generate a backup keypair once (store backup-private.key separately & offline!)
+./scrt backup keygen \
+  --out-key ~/.scrt-backups/backup-private.key \
+  --out-pub ~/.scrt-backups/backup-public.pub
+
+# 2a. Export a portable encrypted logical backup of all KV v2 secrets + scrt policies/entities
+./scrt backup export \
+  --bao-addr https://openbao-2fa.fibe.live \
+  --token "$BAO_TOKEN" \
+  --pub ~/.scrt-backups/backup-public.pub \
+  --out vault-kv-backup.scrtbak
+
+# 2b. Export a full encrypted OpenBao Raft database snapshot (entire OpenBao state)
+./scrt backup snapshot \
+  --bao-addr https://openbao-2fa.fibe.live \
+  --token "$BAO_ROOT_TOKEN" \
+  --pub ~/.scrt-backups/backup-public.pub \
+  --out vault-raft-snapshot.scrtbak
+
+# 3a. Verify or restore a logical KV backup with your private key
+./scrt backup restore --key ~/.scrt-backups/backup-private.key --dry-run vault-kv-backup.scrtbak
+./scrt backup restore --bao-addr https://openbao-2fa.fibe.live --token "$BAO_ROOT_TOKEN" \
+  --key ~/.scrt-backups/backup-private.key vault-kv-backup.scrtbak
+
+# 3b. Verify or force-restore a full Raft database snapshot with your private key
+./scrt backup snapshot-restore --key ~/.scrt-backups/backup-private.key --dry-run vault-raft-snapshot.scrtbak
+./scrt backup snapshot-restore --bao-addr https://openbao-2fa.fibe.live --token "$BAO_ROOT_TOKEN" \
+  --key ~/.scrt-backups/backup-private.key vault-raft-snapshot.scrtbak
+```
