@@ -113,24 +113,26 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 
 	resolvedApproverToken := strings.TrimSpace(*approverToken)
 	if resolvedApproverToken == "" && strings.TrimSpace(*bootstrapAdminToken) != "" {
-		logger.Info("waiting for upstream OpenBao health before auto-bootstrap", "bao_addr", *baoAddr)
-		if err := waitForOpenBaoHealth(ctx, *baoAddr, 45*time.Second); err != nil {
-			return fmt.Errorf("upstream OpenBao health check failed: %w", err)
+		logger.Info("checking upstream OpenBao health for auto-bootstrap", "bao_addr", *baoAddr)
+		if err := waitForOpenBaoHealth(ctx, *baoAddr, 10*time.Second); err != nil {
+			logger.Warn("upstream OpenBao is not unsealed/ready for auto-bootstrap; continuing in setup/proxy-only mode", "error", err)
+		} else {
+			res, err := bao.Bootstrap(ctx, *baoAddr, strings.TrimSpace(*bootstrapAdminToken), bao.BootstrapOptions{
+				KVMount:          *bootstrapKVMount,
+				WrapTTL:          *bootstrapWrapTTL,
+				ApproverTokenTTL: "768h",
+			})
+			if err != nil {
+				logger.Warn("auto-bootstrap failed; continuing in setup/proxy-only mode", "error", err)
+			} else {
+				resolvedApproverToken = res.ApproverToken
+				logger.Info("auto-bootstrapped OpenBao Control Groups",
+					"owner_entity_id", res.OwnerEntityID,
+					"owners_group_id", res.OwnersGroupID,
+					"fallback_policy", res.FallbackPolicy,
+				)
+			}
 		}
-		res, err := bao.Bootstrap(ctx, *baoAddr, strings.TrimSpace(*bootstrapAdminToken), bao.BootstrapOptions{
-			KVMount:          *bootstrapKVMount,
-			WrapTTL:          *bootstrapWrapTTL,
-			ApproverTokenTTL: "768h",
-		})
-		if err != nil {
-			return fmt.Errorf("auto-bootstrap OpenBao Control Groups: %w", err)
-		}
-		resolvedApproverToken = res.ApproverToken
-		logger.Info("auto-bootstrapped OpenBao Control Groups",
-			"owner_entity_id", res.OwnerEntityID,
-			"owners_group_id", res.OwnersGroupID,
-			"fallback_policy", res.FallbackPolicy,
-		)
 	}
 	var approver *bao.ApproverClient
 	if resolvedApproverToken == "" {
