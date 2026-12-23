@@ -5,12 +5,15 @@ actor OpenBaoClient {
     private let session: URLSession
 
     init(baseURLString: String) throws {
-        let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        var normalized = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed),
+        if !normalized.isEmpty && !normalized.contains("://") {
+            normalized = "https://" + normalized
+        }
+        guard let url = URL(string: normalized),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http",
-              url.host != nil else {
+              let host = url.host, !host.isEmpty else {
             throw VaultError.invalidURL
         }
         self.baseURL = url
@@ -298,6 +301,13 @@ actor OpenBaoClient {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            switch urlError.code {
+            case .networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotConnectToHost, .cancelled, .backgroundSessionWasDisconnected:
+                throw VaultError.transientNetwork(urlError.localizedDescription)
+            default:
+                throw VaultError.network(urlError.localizedDescription)
+            }
         } catch {
             throw VaultError.network(error.localizedDescription)
         }

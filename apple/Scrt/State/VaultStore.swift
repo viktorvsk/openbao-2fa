@@ -7,8 +7,6 @@ import UIKit
 @Observable
 @MainActor
 final class VaultStore {
-    static let defaultServerURL = "https://openbao-2fa.fibe.live"
-
     enum ScreenState: Equatable {
         case loading
         case biometricLock
@@ -54,20 +52,23 @@ final class VaultStore {
     var errorBanner: String?
     var toast: ToastMessage?
 
-    // Pending Telegram login state
+    // Pending Telegram login state (persists seamlessly across switching to Telegram and back)
     var pendingTelegramLogin: TelegramLoginStart?
     var isWaitingForTelegram: Bool = false
     var telegramLoginStatusMessage: String?
 
     private let keychain: KeychainStore
     private var activeToken: String?
+    private var activeScenePhase: ScenePhase = .active
     private var telegramPollTask: Task<Void, Never>?
+    private var pendingTelegramExpiresAt: Date?
+    private var pendingTelegramServerURL: String?
     private var toastTask: Task<Void, Never>?
     private var pendingDeepLinkWrap: (server: String?, wrapToken: String)?
 
     init(keychain: KeychainStore = KeychainStore()) {
         self.keychain = keychain
-        self.serverURL = UserDefaults.standard.string(forKey: "scrt.serverURL") ?? Self.defaultServerURL
+        self.serverURL = UserDefaults.standard.string(forKey: "scrt.serverURL") ?? ""
         if UserDefaults.standard.object(forKey: "scrt.requireBiometrics") == nil {
             self.requireBiometrics = true
         } else {
@@ -80,6 +81,25 @@ final class VaultStore {
         }
         let savedClear = UserDefaults.standard.integer(forKey: "scrt.clipboardClearSeconds")
         self.clipboardClearSeconds = savedClear > 0 ? savedClear : 60
+    }
+
+    var normalizedServerURL: String {
+        var trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !trimmed.isEmpty && !trimmed.contains("://") {
+            trimmed = "https://" + trimmed
+        }
+        return trimmed
+    }
+
+    var hasValidServerURL: Bool {
+        guard let url = URL(string: normalizedServerURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Startup & Lifecycle
@@ -100,18 +120,21 @@ final class VaultStore {
             return
         }
 
-        // No stored session: check if server is sealed first, or process pending deep link.
         if let pending = pendingDeepLinkWrap {
             pendingDeepLinkWrap = nil
             await completeDeepLinkPairing(server: pending.server, wrapToken: pending.wrapToken)
             return
         }
 
-        await checkSealStatusForSignedOut()
+        if hasValidServerURL {
+            await checkSealStatusForSignedOut()
+        } else {
+            screenState = .signedOut
+        }
     }
 
     func unlockWithBiometrics() async {
-        let ok = await BiometricAuthenticator.authenticate(reason: "Unlock scrt secrets vault")
+        let ok = await BiometricAuthenticator.authenticate(reason: "Unlock scrt")
         guard ok else {
             screenState = .biometricLock
             return
@@ -128,15 +151,39 @@ final class VaultStore {
             kvMount = saved.kvMount
             activeToken = saved.token
             await syncVaultAndSecrets()
-        } else {
+        } else if hasValidServerURL {
             await checkSealStatusForSignedOut()
+        } else {
+            screenState = .signedOut
         }
     }
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
-        if phase == .background && lockOnBackground && requireBiometrics && screenState == .ready {
-            activeToken = nil
-            screenState = .biometricLock
+        activeScenePhase = phase
+
+        switch phase {
+        case .background:
+            if lockOnBackground && requireBiometrics && screenState == .ready {
+                activeToken = nil
+                screenState = .biometricLock
+            }
+            // Pause the active long-poll socket while backgrounded (keeping the pending
+            // challenge intact) so iOS never surfaces a spurious "network connection was lost"
+            // error when switching to Telegram to approve.
+            if pendingTelegramLogin != nil {
+                telegramPollTask?.cancel()
+                telegramPollTask = nil
+            }
+
+        case .active:
+            // Immediately resume polling when returning from Telegram so an approved login
+            // finishes within ~100ms without errors.
+            if let pending = pendingTelegramLogin {
+                resumeTelegramPolling(for: pending)
+            }
+
+        default:
+            break
         }
     }
 
@@ -146,10 +193,11 @@ final class VaultStore {
         screenState = .biometricLock
     }
 
-    // MARK: - Deep Link (`gg.fibe.scrt://pair?server=...&wrap=...`)
+    // MARK: - Deep Link (`scrt://pair?server=...&wrap=...`)
 
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "gg.fibe.scrt" else { return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "scrt" else { return }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = components?.queryItems ?? []
         let wrap = items.first(where: { $0.name == "wrap" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,17 +221,17 @@ final class VaultStore {
         }
         errorBanner = nil
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
                 screenState = .sealed(status)
-                errorBanner = "Unseal OpenBao first, then send /login again."
+                errorBanner = "Unseal the vault first, then sign in again."
                 return
             }
             let realToken = try await client.unwrapClientToken(wrapToken: wrapToken)
             try await finishSignIn(token: realToken, client: client)
-            showToast("Signed in via Telegram", systemImage: "checkmark.shield.fill")
+            showToast("Signed in", systemImage: "checkmark.shield.fill")
         } catch {
             errorBanner = error.localizedDescription
             if activeToken == nil {
@@ -195,25 +243,28 @@ final class VaultStore {
     // MARK: - Seal / Unseal
 
     func checkSealStatusForSignedOut() async {
+        guard hasValidServerURL else {
+            screenState = .signedOut
+            return
+        }
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
-            if status.sealed {
-                screenState = .sealed(status)
-            } else {
-                screenState = .signedOut
-            }
+            screenState = status.sealed ? .sealed(status) : .signedOut
         } catch {
-            // Keep sign-in screen accessible so user can inspect or adjust Server URL.
             screenState = .signedOut
-            errorBanner = error.localizedDescription
         }
     }
 
     func openUnsealScreen() async {
+        guard hasValidServerURL else {
+            errorBanner = "Enter your server URL first."
+            return
+        }
+        errorBanner = nil
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             screenState = .sealed(status)
@@ -224,13 +275,13 @@ final class VaultStore {
 
     func submitUnsealShare(_ share: String) async throws -> SealStatus {
         errorBanner = nil
-        let client = try OpenBaoClient(baseURLString: serverURL)
+        let client = try OpenBaoClient(baseURLString: normalizedServerURL)
         let updated = try await client.submitUnsealKey(share)
         sealStatus = updated
         if updated.sealed {
             screenState = .sealed(updated)
         } else {
-            showToast("OpenBao unsealed", systemImage: "lock.open.fill")
+            showToast("Vault unsealed", systemImage: "lock.open.fill")
             if let saved = try? keychain.loadSession() {
                 activeToken = saved.token
                 await syncVaultAndSecrets()
@@ -242,23 +293,30 @@ final class VaultStore {
     }
 
     func resetUnseal() async throws -> SealStatus {
-        let client = try OpenBaoClient(baseURLString: serverURL)
+        let client = try OpenBaoClient(baseURLString: normalizedServerURL)
         let updated = try await client.resetUnsealProgress()
         sealStatus = updated
         screenState = .sealed(updated)
         return updated
     }
 
-    // MARK: - Telegram Login Flow
+    // MARK: - Telegram Login Flow (Background-Safe)
 
     func startTelegramLogin() async {
+        guard hasValidServerURL else {
+            errorBanner = "Enter your server URL first."
+            return
+        }
         cancelTelegramLogin()
         errorBanner = nil
-        telegramLoginStatusMessage = "Sending approval prompt to your Telegram..."
         isWaitingForTelegram = true
+        telegramLoginStatusMessage = "Sending request to Telegram..."
+
+        let targetURL = normalizedServerURL
+        serverURL = targetURL
 
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: targetURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -268,14 +326,12 @@ final class VaultStore {
                 return
             }
 
-            let deviceName = currentDeviceName()
-            let start = try await client.startTelegramLogin(deviceName: deviceName)
+            let start = try await client.startTelegramLogin(deviceName: currentDeviceName())
             pendingTelegramLogin = start
-            telegramLoginStatusMessage = "Open Telegram and tap Approve if the code matches."
-
-            telegramPollTask = Task { [weak self] in
-                await self?.pollTelegramLoop(client: client, start: start)
-            }
+            pendingTelegramServerURL = targetURL
+            pendingTelegramExpiresAt = Date().addingTimeInterval(TimeInterval(start.expiresIn + 120))
+            telegramLoginStatusMessage = "Approve in Telegram, then return here."
+            resumeTelegramPolling(for: start)
         } catch {
             isWaitingForTelegram = false
             telegramLoginStatusMessage = nil
@@ -287,31 +343,65 @@ final class VaultStore {
         telegramPollTask?.cancel()
         telegramPollTask = nil
         pendingTelegramLogin = nil
+        pendingTelegramExpiresAt = nil
+        pendingTelegramServerURL = nil
         isWaitingForTelegram = false
         telegramLoginStatusMessage = nil
     }
 
+    private func resumeTelegramPolling(for start: TelegramLoginStart) {
+        if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
+            cancelTelegramLogin()
+            errorBanner = "Login request expired. Try again."
+            return
+        }
+        telegramPollTask?.cancel()
+        errorBanner = nil
+        isWaitingForTelegram = true
+        telegramLoginStatusMessage = "Approve in Telegram, then return here."
+
+        let targetURL = pendingTelegramServerURL ?? normalizedServerURL
+        guard let client = try? OpenBaoClient(baseURLString: targetURL) else {
+            cancelTelegramLogin()
+            errorBanner = VaultError.invalidURL.localizedDescription
+            return
+        }
+
+        telegramPollTask = Task { [weak self] in
+            await self?.pollTelegramLoop(client: client, start: start)
+        }
+    }
+
     private func pollTelegramLoop(client: OpenBaoClient, start: TelegramLoginStart) async {
+        var consecutiveErrors = 0
+
         while !Task.isCancelled {
+            if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
+                cancelTelegramLogin()
+                errorBanner = "Login request expired. Try again."
+                return
+            }
+
             do {
                 let poll = try await client.pollTelegramLogin(
                     challengeID: start.challengeID,
                     pollSecret: start.pollSecret
                 )
                 if Task.isCancelled { return }
+                consecutiveErrors = 0
 
                 switch poll.status {
                 case "approved":
                     guard let wrapToken = poll.wrapToken, !wrapToken.isEmpty else {
-                        errorBanner = "Approval succeeded without a wrap token."
                         cancelTelegramLogin()
+                        errorBanner = "Approval succeeded without a token."
                         return
                     }
-                    telegramLoginStatusMessage = "Unwrapping 30-day KV-admin token..."
+                    telegramLoginStatusMessage = "Signing in..."
                     let clientToken = try await client.unwrapClientToken(wrapToken: wrapToken)
                     cancelTelegramLogin()
                     try await finishSignIn(token: clientToken, client: client)
-                    showToast("Signed in via Telegram", systemImage: "checkmark.shield.fill")
+                    showToast("Signed in", systemImage: "checkmark.shield.fill")
                     return
 
                 case "denied":
@@ -321,14 +411,33 @@ final class VaultStore {
 
                 case "expired":
                     cancelTelegramLogin()
-                    errorBanner = "Login request expired. Tap Sign in with Telegram to try again."
+                    errorBanner = "Login request expired. Try again."
                     return
 
                 default:
                     continue
                 }
+            } catch VaultError.transientNetwork {
+                if Task.isCancelled { return }
+                // Normal when switching to Telegram and returning; silently retry once foregrounded.
+                if activeScenePhase != .active {
+                    return
+                }
+                consecutiveErrors += 1
+                if consecutiveErrors > 8 {
+                    cancelTelegramLogin()
+                    errorBanner = "Could not reach server. Try again."
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(700))
+                continue
+            } catch is CancellationError {
+                return
             } catch {
                 if Task.isCancelled { return }
+                if activeScenePhase != .active {
+                    return
+                }
                 cancelTelegramLogin()
                 errorBanner = error.localizedDescription
                 return
@@ -338,17 +447,24 @@ final class VaultStore {
 
     // MARK: - Manual / Wrap Token Sign-In
 
-    func signInWithToken(_ rawToken: String, unwrapFirst: Bool) async {
+    func signInWithToken(_ rawToken: String) async {
+        guard hasValidServerURL else {
+            errorBanner = "Enter your server URL first."
+            return
+        }
         let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorBanner = "Paste a wrap token or OpenBao token."
+            errorBanner = "Paste a token first."
             return
         }
         cancelTelegramLogin()
         errorBanner = nil
 
+        let targetURL = normalizedServerURL
+        serverURL = targetURL
+
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: targetURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -356,17 +472,13 @@ final class VaultStore {
                 return
             }
 
+            // Auto-detect whether this is a direct OpenBao token or a single-use wrap token.
             let resolvedToken: String
-            if unwrapFirst {
+            do {
+                _ = try await client.lookupSelf(token: trimmed)
+                resolvedToken = trimmed
+            } catch VaultError.unauthorized {
                 resolvedToken = try await client.unwrapClientToken(wrapToken: trimmed)
-            } else {
-                // Auto-fallback: if direct lookup fails with 403, try unwrapping in case user pasted a wrap token.
-                do {
-                    _ = try await client.lookupSelf(token: trimmed)
-                    resolvedToken = trimmed
-                } catch VaultError.unauthorized {
-                    resolvedToken = try await client.unwrapClientToken(wrapToken: trimmed)
-                }
             }
             try await finishSignIn(token: resolvedToken, client: client)
             showToast("Signed in", systemImage: "checkmark.shield.fill")
@@ -378,7 +490,7 @@ final class VaultStore {
     private func finishSignIn(token: String, client: OpenBaoClient) async throws {
         let info = try await client.lookupSelf(token: token)
         try keychain.saveSession(StoredSession(
-            serverURL: serverURL,
+            serverURL: normalizedServerURL,
             token: token,
             kvMount: kvMount,
             savedAt: Date()
@@ -390,7 +502,7 @@ final class VaultStore {
 
     func signOut(revokeRemote: Bool = true) async {
         cancelTelegramLogin()
-        if revokeRemote, let token = activeToken, let client = try? OpenBaoClient(baseURLString: serverURL) {
+        if revokeRemote, let token = activeToken, let client = try? OpenBaoClient(baseURLString: normalizedServerURL) {
             await client.revokeSelf(token: token)
         }
         try? keychain.deleteSession()
@@ -414,7 +526,7 @@ final class VaultStore {
         defer { isRefreshing = false }
 
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -429,7 +541,7 @@ final class VaultStore {
             secretPaths = paths
             screenState = .ready
         } catch VaultError.sealed {
-            if let client = try? OpenBaoClient(baseURLString: serverURL),
+            if let client = try? OpenBaoClient(baseURLString: normalizedServerURL),
                let status = try? await client.sealStatus() {
                 sealStatus = status
                 screenState = .sealed(status)
@@ -442,7 +554,7 @@ final class VaultStore {
             tokenInfo = nil
             secretPaths = []
             screenState = .signedOut
-            errorBanner = msg.isEmpty ? "Your 30-day KV-admin token expired. Sign in again via Telegram." : msg
+            errorBanner = msg.isEmpty ? "Session expired. Sign in again." : msg
         } catch {
             errorBanner = error.localizedDescription
             if screenState == .loading {
@@ -456,14 +568,14 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             return try await client.readSecret(token: token, path: path, kvMount: kvMount)
         } catch VaultError.sealed {
             await openUnsealScreen()
             throw VaultError.sealed(sealStatus)
         } catch VaultError.unauthorized(let msg) {
             await signOut(revokeRemote: false)
-            errorBanner = msg.isEmpty ? "Session expired. Sign in again via Telegram." : msg
+            errorBanner = msg.isEmpty ? "Session expired. Sign in again." : msg
             throw VaultError.unauthorized(msg)
         }
     }
@@ -473,10 +585,10 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             try await client.writeSecret(token: token, path: path, fields: fields, kvMount: kvMount)
             await syncVaultAndSecrets()
-            showToast("Saved \(path)", systemImage: "checkmark.circle.fill")
+            showToast("Saved", systemImage: "checkmark.circle.fill")
         } catch VaultError.sealed {
             await openUnsealScreen()
             throw VaultError.sealed(sealStatus)
@@ -488,10 +600,10 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: serverURL)
+            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
             try await client.deleteSecret(token: token, path: path, kvMount: kvMount)
             secretPaths.removeAll { $0.path == path }
-            showToast("Deleted \(path)", systemImage: "trash")
+            showToast("Deleted", systemImage: "trash")
         } catch VaultError.sealed {
             await openUnsealScreen()
             throw VaultError.sealed(sealStatus)
@@ -526,17 +638,17 @@ final class VaultStore {
     }
 
     var webUIURL: URL? {
-        let clean = serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return URL(string: clean + "/ui/")
+        guard hasValidServerURL else { return nil }
+        return URL(string: normalizedServerURL + "/ui/")
     }
 
     func copySecretValue(_ value: String, label: String, sensitive: Bool) {
         if sensitive {
             ClipboardManager.copySensitive(value, clearAfterSeconds: TimeInterval(clipboardClearSeconds))
-            showToast("Copied \(label) · clears in \(clipboardClearSeconds)s", systemImage: "doc.on.doc.fill")
+            showToast("Copied \(label)", systemImage: "checkmark")
         } else {
             ClipboardManager.copyPlain(value)
-            showToast("Copied \(label)", systemImage: "doc.on.doc")
+            showToast("Copied \(label)", systemImage: "checkmark")
         }
     }
 
@@ -546,7 +658,7 @@ final class VaultStore {
             toast = ToastMessage(text: text, systemImage: systemImage)
         }
         toastTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.4))
+            try? await Task.sleep(for: .seconds(2.0))
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut) {
                 self?.toast = nil

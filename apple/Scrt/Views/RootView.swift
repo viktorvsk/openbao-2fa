@@ -23,16 +23,9 @@ struct RootView: View {
     private var content: some View {
         switch store.screenState {
         case .loading:
-            VStack(spacing: 16) {
-                Image(systemName: "key.shield.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(.tint)
-                ProgressView("Connecting to vault...")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemGroupedBackground))
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemGroupedBackground))
 
         case .biometricLock:
             BiometricLockView(store: store)
@@ -55,35 +48,25 @@ private struct BiometricLockView: View {
     var body: some View {
         VStack(spacing: 24) {
             Spacer()
-            ZStack {
-                Circle()
-                    .fill(.tint.opacity(0.12))
-                    .frame(width: 96, height: 96)
-                Image(systemName: BiometricAuthenticator.biometrySystemImage)
-                    .font(.system(size: 42))
-                    .foregroundStyle(.tint)
-            }
+            Image(systemName: BiometricAuthenticator.biometrySystemImage)
+                .font(.system(size: 52, weight: .semibold))
+                .foregroundStyle(.tint)
+                .symbolRenderingMode(.hierarchical)
 
-            VStack(spacing: 8) {
-                Text("scrt is Locked")
-                    .font(.title2.bold())
-                Text("Authenticate with \(BiometricAuthenticator.biometryLabel) to access your OpenBao secrets.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            }
+            Text("Locked")
+                .font(.title2.bold())
 
             Button {
                 Task { await store.unlockWithBiometrics() }
             } label: {
-                Label("Unlock with \(BiometricAuthenticator.biometryLabel)", systemImage: BiometricAuthenticator.biometrySystemImage)
-                    .font(.headline)
-                    .frame(maxWidth: 280)
-                    .padding(.vertical, 14)
+                Text("Unlock with \(BiometricAuthenticator.biometryLabel)")
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: 260)
+                    .padding(.vertical, 10)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .buttonBorderShape(.roundedRectangle(radius: 14))
 
             Spacer()
 
@@ -102,18 +85,16 @@ private struct ToastBanner: View {
     let message: VaultStore.ToastMessage
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: message.systemImage)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+                .font(.footnote.weight(.semibold))
             Text(message.text)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(2)
         }
+        .foregroundStyle(.primary)
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.black.opacity(0.86), in: Capsule())
-        .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
+        .padding(.vertical, 11)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
     }
 }

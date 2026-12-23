@@ -1,11 +1,11 @@
 import CryptoKit
 import Foundation
 
-// Manages TestFlight internal "Friends" beta group assignment & verification for gg.fibe.scrt.
+// Manages TestFlight internal "Friends" beta group assignment & verification for com.viktorvsk.scrt.
 //
 // Usage:
-//   swift apple/scripts/asc-friends.swift status  [--bundle-id gg.fibe.scrt] [--build 1]
-//   swift apple/scripts/asc-friends.swift publish [--bundle-id gg.fibe.scrt] [--build 1] [--tester me@viktorvsk.com] [--notes "..."] [--wait-minutes 15]
+//   swift apple/scripts/asc-friends.swift status  [--bundle-id com.viktorvsk.scrt] [--build 1]
+//   swift apple/scripts/asc-friends.swift publish [--bundle-id com.viktorvsk.scrt] [--build 1] [--tester me@viktorvsk.com] [--notes "..."] [--wait-minutes 15]
 //
 // Required env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH
 
@@ -25,7 +25,7 @@ func option(_ name: String) -> String? {
     return args[idx + 1]
 }
 
-let bundleID = option("--bundle-id") ?? "gg.fibe.scrt"
+let bundleID = option("--bundle-id") ?? "com.viktorvsk.scrt"
 let buildNumber = option("--build") ?? "1"
 let testerEmail = option("--tester") ?? "me@viktorvsk.com"
 let groupName = option("--group") ?? "Friends"
@@ -107,7 +107,7 @@ guard let app = apps.first else {
        Create it once in App Store Connect (15 seconds):
          1. Open https://appstoreconnect.apple.com/apps
          2. Click "+" → "New App"
-         3. Platform: iOS | Name: scrt (or Scrt Vault) | Bundle ID: \(bundleID) | SKU: fibe-scrt
+         3. Platform: iOS | Name: Scrt | Bundle ID: \(bundleID) | SKU: scrt-ios
        Then re-run this script!
     \n
     """, stderr)

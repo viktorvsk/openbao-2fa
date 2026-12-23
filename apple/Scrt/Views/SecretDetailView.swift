@@ -19,11 +19,11 @@ struct SecretDetailView: View {
     var body: some View {
         Group {
             if isLoading && detail == nil {
-                ProgressView("Loading secret...")
+                ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, detail == nil {
                 ContentUnavailableView {
-                    Label("Unable to Load Secret", systemImage: "exclamationmark.triangle")
+                    Label("Couldn't Load Secret", systemImage: "exclamationmark.triangle")
                 } description: {
                     Text(errorMessage)
                 } actions: {
@@ -35,43 +35,18 @@ struct SecretDetailView: View {
             } else if let detail {
                 List {
                     Section {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(titleName)
-                                .font(.title2.bold())
-                            Text(detail.path)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                    }
-
-                    Section("Fields") {
                         ForEach(detail.fields) { field in
                             fieldRow(field)
                         }
-                    }
-
-                    Section("Metadata") {
-                        LabeledContent("Path", value: detail.path)
-                        LabeledContent("Version", value: "v\(detail.version)")
+                    } header: {
+                        Text(detail.path)
+                            .textCase(nil)
+                            .font(.caption)
+                    } footer: {
                         if let updated = detail.createdTime {
-                            LabeledContent("Updated", value: updated.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        LabeledContent("Fields", value: "\(detail.fields.count)")
-                    }
-
-                    Section {
-                        Button {
-                            let dotenv = DotEnvParser.format(detail.fields)
-                            store.copySecretValue(dotenv, label: ".env snippet", sensitive: true)
-                        } label: {
-                            Label("Copy All as .env", systemImage: "doc.on.clipboard")
-                        }
-
-                        Button(role: .destructive) {
-                            confirmingDelete = true
-                        } label: {
-                            Label("Delete Secret", systemImage: "trash")
+                            Text("Version \(detail.version) · Updated \(updated.formatted(date: .abbreviated, time: .shortened))")
+                        } else {
+                            Text("Version \(detail.version)")
                         }
                     }
                 }
@@ -82,14 +57,30 @@ struct SecretDetailView: View {
             }
         }
         .navigationTitle(titleName)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if detail != nil {
+                if let detail {
                     Button("Edit") {
                         showingEditor = true
                     }
-                    .fontWeight(.semibold)
+
+                    Menu {
+                        Button {
+                            let dotenv = DotEnvParser.format(detail.fields)
+                            store.copySecretValue(dotenv, label: ".env", sensitive: true)
+                        } label: {
+                            Label("Copy as .env", systemImage: "doc.on.clipboard")
+                        }
+
+                        Button(role: .destructive) {
+                            confirmingDelete = true
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
                 }
             }
         }
@@ -106,8 +97,8 @@ struct SecretDetailView: View {
                 }
             }
         }
-        .confirmationDialog("Delete \(path)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Delete Secret", role: .destructive) {
+        .confirmationDialog("Delete \(titleName)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
                 Task {
                     try? await store.deleteSecret(path: path)
                     dismiss()
@@ -115,7 +106,7 @@ struct SecretDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the secret and all its versions from OpenBao.")
+            Text("This permanently deletes \(path) from OpenBao.")
         }
     }
 
@@ -123,12 +114,11 @@ struct SecretDetailView: View {
     private func fieldRow(_ field: SecretField) -> some View {
         let isHidden = field.isSensitive && !revealedKeys.contains(field.key)
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(field.key)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .textCase(nil)
 
                 Spacer()
 
@@ -170,14 +160,11 @@ struct SecretDetailView: View {
             }
 
             if isHidden {
-                Text(String(repeating: "•", count: min(max(field.value.count, 10), 22)))
+                Text(String(repeating: "•", count: min(max(field.value.count, 10), 20)))
                     .font(.system(.body, design: .monospaced))
                     .foregroundStyle(.primary)
-                    .onTapGesture {
-                        store.copySecretValue(field.value, label: field.key, sensitive: true)
-                    }
             } else if field.isMultiline {
-                ScrollView(.horizontal, showsIndicators: true) {
+                ScrollView(.horizontal, showsIndicators: false) {
                     Text(field.value)
                         .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(.primary)
@@ -185,15 +172,21 @@ struct SecretDetailView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(10)
-                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
-                Text(field.value.isEmpty ? "(empty)" : field.value)
+                Text(field.value.isEmpty ? "Empty" : field.value)
                     .font(field.isSensitive ? .system(.body, design: .monospaced) : .body)
                     .foregroundStyle(field.value.isEmpty ? .tertiary : .primary)
                     .textSelection(.enabled)
             }
         }
-        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !field.value.isEmpty {
+                store.copySecretValue(field.value, label: field.key, sensitive: field.isSensitive)
+            }
+        }
+        .padding(.vertical, 3)
     }
 
     private func loadSecret() async {

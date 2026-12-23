@@ -15,25 +15,18 @@ struct UnsealView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    VStack(spacing: 16) {
-                        ZStack {
-                            Circle()
-                                .fill(status.sealed ? Color.orange.opacity(0.15) : Color.green.opacity(0.15))
-                                .frame(width: 76, height: 76)
-                            Image(systemName: status.sealed ? "lock.shield.fill" : "lock.open.fill")
-                                .font(.system(size: 34))
-                                .foregroundStyle(status.sealed ? .orange : .green)
-                        }
+            ScrollView {
+                VStack(spacing: 28) {
+                    Spacer(minLength: 24)
 
-                        VStack(spacing: 4) {
-                            Text(status.initialized ? "OpenBao is Sealed" : "OpenBao Not Initialized")
-                                .font(.title3.bold())
-                            Text(store.serverURL)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    VStack(spacing: 12) {
+                        Image(systemName: status.sealed ? "lock.shield.fill" : "lock.open.fill")
+                            .font(.system(size: 54, weight: .semibold))
+                            .foregroundStyle(status.sealed ? .orange : .green)
+                            .symbolRenderingMode(.hierarchical)
+
+                        Text(status.initialized ? "Vault is Sealed" : "Vault Not Initialized")
+                            .font(.title2.bold())
 
                         if status.initialized && status.t > 0 {
                             VStack(spacing: 8) {
@@ -41,137 +34,124 @@ struct UnsealView: View {
                                     ForEach(0..<status.t, id: \.self) { idx in
                                         Circle()
                                             .fill(idx < status.progress ? Color.green : Color.secondary.opacity(0.25))
-                                            .frame(width: 14, height: 14)
-                                            .overlay {
-                                                if idx < status.progress {
-                                                    Image(systemName: "checkmark")
-                                                        .font(.system(size: 8, weight: .bold))
-                                                        .foregroundStyle(.white)
-                                                }
-                                            }
+                                            .frame(width: 12, height: 12)
                                     }
                                 }
-                                Text("\(status.progress) of \(status.t) unseal shares entered (\(status.n) total)")
-                                    .font(.footnote.weight(.medium))
+                                Text("\(status.progress) of \(status.t) unseal keys entered")
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
                         }
-
-                        HStack(spacing: 12) {
-                            if let storage = status.storageType, !storage.isEmpty {
-                                Label(storage.uppercased(), systemImage: "externaldrive.fill")
-                            }
-                            if !status.version.isEmpty {
-                                Label("v\(status.version)", systemImage: "server.rack")
-                            }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                }
 
-                if status.initialized {
-                    Section {
-                        HStack(spacing: 10) {
-                            Group {
-                                if showKeyText {
-                                    TextField("Paste unseal key share \(status.progress + 1)", text: $keyShare)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .font(.system(.body, design: .monospaced))
-                                } else {
-                                    SecureField("Paste unseal key share \(status.progress + 1)", text: $keyShare)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .font(.system(.body, design: .monospaced))
+                    if status.initialized {
+                        VStack(spacing: 14) {
+                            HStack(spacing: 10) {
+                                Group {
+                                    if showKeyText {
+                                        TextField("Unseal key \(status.progress + 1)", text: $keyShare)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                            .font(.system(.body, design: .monospaced))
+                                    } else {
+                                        SecureField("Unseal key \(status.progress + 1)", text: $keyShare)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                            .font(.system(.body, design: .monospaced))
+                                    }
                                 }
+
+                                Button {
+                                    showKeyText.toggle()
+                                } label: {
+                                    Image(systemName: showKeyText ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button("Paste") {
+                                    if let pasted = ClipboardManager.pasteString() {
+                                        keyShare = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                             Button {
-                                showKeyText.toggle()
+                                Task { await submitShare() }
                             } label: {
-                                Image(systemName: showKeyText ? "eye.slash" : "eye")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button("Paste") {
-                                if let pasted = ClipboardManager.pasteString() {
-                                    keyShare = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                                HStack(spacing: 8) {
+                                    if isSubmitting { ProgressView().tint(.white) }
+                                    Text("Unseal")
+                                        .fontWeight(.semibold)
                                 }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .buttonBorderShape(.roundedRectangle(radius: 14))
+                            .disabled(isSubmitting || keyShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                        Button {
-                            Task { await submitShare() }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if isSubmitting {
-                                    ProgressView()
-                                        .padding(.trailing, 6)
+                            if status.progress > 0 {
+                                Button("Reset Progress", role: .destructive) {
+                                    Task { await resetProgress() }
                                 }
-                                Text("Submit Unseal Share")
-                                    .fontWeight(.semibold)
-                                Spacer()
+                                .font(.subheadline)
+                                .disabled(isSubmitting)
                             }
                         }
-                        .disabled(isSubmitting || keyShare.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        if status.progress > 0 {
-                            Button("Reset Unseal Progress", role: .destructive) {
-                                Task { await resetProgress() }
-                            }
-                            .disabled(isSubmitting)
-                        }
-                    } header: {
-                        Text("Unseal Key Share")
-                    } footer: {
-                        Text("Unseal keys are sent directly over HTTPS to /v1/sys/unseal and are never saved on this device.")
-                    }
-                } else {
-                    Section {
-                        Text("Initialize this OpenBao cluster from CLI first (`POST /v1/sys/init`), save your Shamir shares safely, then tap Refresh.")
+                    } else {
+                        Text("Initialize OpenBao from CLI first, then tap Refresh.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                }
 
-                if let err = localError ?? store.errorBanner {
-                    Section {
+                    if let err = localError ?? store.errorBanner {
                         Label(err, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
                             .font(.footnote)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
                     }
-                }
 
-                Section("Server") {
-                    TextField("Server URL", text: $store.serverURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Refresh Seal Status") {
-                        Task { await refreshStatus() }
-                    }
-                    if let webUI = store.webUIURL {
-                        Link(destination: webUI) {
-                            Label("Open OpenBao Web UI", systemImage: "safari")
-                        }
-                    }
+                    Spacer()
                 }
+                .padding(.horizontal, 24)
             }
-            .navigationTitle("Unseal Vault")
+            .scrollDismissesKeyboard(.interactively)
+            .background(Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !status.sealed {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Continue") {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !status.sealed {
+                        Button("Done") {
                             Task { await store.bootstrap() }
                         }
+                    } else {
+                        Button("Sign In") {
+                            store.screenState = .signedOut
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            Task { await refreshStatus() }
+                        } label: {
+                            Label("Refresh Status", systemImage: "arrow.clockwise")
+                        }
+                        if let webUI = store.webUIURL {
+                            Link(destination: webUI) {
+                                Label("Open Web UI", systemImage: "safari")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
                 }
             }
@@ -209,7 +189,7 @@ struct UnsealView: View {
     private func refreshStatus() async {
         localError = nil
         do {
-            let client = try OpenBaoClient(baseURLString: store.serverURL)
+            let client = try OpenBaoClient(baseURLString: store.normalizedServerURL)
             let updated = try await client.sealStatus()
             status = updated
             store.sealStatus = updated

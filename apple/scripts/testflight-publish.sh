@@ -4,25 +4,21 @@ umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APPLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BUNDLE_ID="${SCRT_BUNDLE_ID:-gg.fibe.scrt}"
+BUNDLE_ID="${SCRT_BUNDLE_ID:-com.viktorvsk.scrt}"
 TESTER_EMAIL="${SCRT_TESTFLIGHT_TESTER:-me@viktorvsk.com}"
 GROUP_NAME="${SCRT_TESTFLIGHT_GROUP:-Friends}"
-BAO_ADDR="${BAO_ADDR:-https://openbao-2fa.fibe.live}"
 
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-# Load App Store Connect credentials from env, or pull from hardened OpenBao (fibe/apple/app-store-connect).
+# Load App Store Connect credentials from env (ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH),
+# or optionally from an OpenBao KV v2 secret when BAO_ADDR + BAO_TOKEN + ASC_SECRET_PATH are set.
 if [[ -z "${ASC_KEY_ID:-}" || -z "${ASC_ISSUER_ID:-}" || -z "${ASC_KEY_PATH:-}" ]]; then
-  TOKEN="${BAO_TOKEN:-}"
-  if [[ -z "$TOKEN" && -f "$HOME/.scrt-backups/openbao-init-keys.json" ]]; then
-    TOKEN="$(jq -r '.root_token' "$HOME/.scrt-backups/openbao-init-keys.json")"
-  fi
-  if [[ -z "$TOKEN" ]]; then
-    echo "error: set ASC_KEY_ID/ASC_ISSUER_ID/ASC_KEY_PATH or BAO_TOKEN to load fibe/apple/app-store-connect" >&2
+  if [[ -z "${BAO_ADDR:-}" || -z "${BAO_TOKEN:-}" || -z "${ASC_SECRET_PATH:-}" ]]; then
+    echo "error: set ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_PATH (or BAO_ADDR + BAO_TOKEN + ASC_SECRET_PATH)" >&2
     exit 2
   fi
-  curl -fsS -H "X-Bao-Token: $TOKEN" "$BAO_ADDR/v1/secret/data/fibe/apple/app-store-connect" > "$TMPDIR/asc.json"
+  curl -fsS -H "X-Bao-Token: $BAO_TOKEN" "${BAO_ADDR%/}/v1/secret/data/${ASC_SECRET_PATH#/}" > "$TMPDIR/asc.json"
   export ASC_KEY_ID="$(jq -r '.data.data.ASC_KEY_ID' "$TMPDIR/asc.json")"
   export ASC_ISSUER_ID="$(jq -r '.data.data.ASC_ISSUER_ID' "$TMPDIR/asc.json")"
   mkdir -p "$TMPDIR/private_keys"

@@ -41,14 +41,14 @@ struct VaultHomeView: View {
                     }
                 }
 
-                if searchText.isEmpty && !store.topFoldersWithCounts.isEmpty {
+                if searchText.isEmpty && store.topFoldersWithCounts.count > 1 {
                     Section {
-                        FolderCategoryGrid(
+                        FolderFilterBar(
                             totalCount: store.secretPaths.count,
                             folders: store.topFoldersWithCounts,
                             selectedFolder: $selectedFolder
                         )
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                         .listRowBackground(Color.clear)
                     }
                 }
@@ -56,16 +56,16 @@ struct VaultHomeView: View {
                 if filteredSecrets.isEmpty && !store.isRefreshing {
                     ContentUnavailableView {
                         Label(
-                            searchText.isEmpty ? "No Secrets Yet" : "No Matching Secrets",
+                            searchText.isEmpty ? "No Passwords" : "No Results",
                             systemImage: searchText.isEmpty ? "key.slash" : "magnifyingglass"
                         )
                     } description: {
                         Text(searchText.isEmpty
-                             ? "Tap + to create your first secret in OpenBao."
-                             : "Try a different path or clear the folder filter.")
+                             ? "Tap + to add your first secret."
+                             : "Try a different search term.")
                     } actions: {
                         if selectedFolder != nil {
-                            Button("Show All Folders") { selectedFolder = nil }
+                            Button("Show All") { selectedFolder = nil }
                         } else if searchText.isEmpty {
                             Button("New Secret") { showingNewSecret = true }
                                 .buttonStyle(.borderedProminent)
@@ -73,7 +73,7 @@ struct VaultHomeView: View {
                     }
                     .listRowBackground(Color.clear)
                 } else if !searchText.isEmpty {
-                    Section("Results (\(filteredSecrets.count))") {
+                    Section {
                         ForEach(filteredSecrets) { item in
                             secretRow(item)
                         }
@@ -90,25 +90,19 @@ struct VaultHomeView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle(selectedFolder ?? "Passwords")
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search secrets or paths")
+            .searchable(text: $searchText, prompt: "Search")
             .refreshable {
                 await store.syncVaultAndSecrets()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if selectedFolder != nil {
-                        Button {
-                            withAnimation { selectedFolder = nil }
-                        } label: {
-                            Label("All", systemImage: "chevron.left")
-                        }
-                    } else if store.requireBiometrics {
+                    if store.requireBiometrics {
                         Button {
                             store.lockNow()
                         } label: {
                             Image(systemName: "lock.fill")
                         }
-                        .accessibilityLabel("Lock Vault")
+                        .accessibilityLabel("Lock")
                     }
                 }
 
@@ -139,14 +133,14 @@ struct VaultHomeView: View {
                 SettingsView(store: store)
             }
             .confirmationDialog(
-                "Delete \(secretToDelete?.path ?? "secret")?",
+                "Delete \(secretToDelete?.displayName ?? "secret")?",
                 isPresented: Binding(
                     get: { secretToDelete != nil },
                     set: { if !$0 { secretToDelete = nil } }
                 ),
                 titleVisibility: .visible
             ) {
-                Button("Delete Secret", role: .destructive) {
+                Button("Delete", role: .destructive) {
                     if let target = secretToDelete {
                         secretToDelete = nil
                         Task { try? await store.deleteSecret(path: target.path) }
@@ -156,7 +150,7 @@ struct VaultHomeView: View {
                     secretToDelete = nil
                 }
             } message: {
-                Text("This permanently removes the secret metadata and all versions from OpenBao.")
+                Text("This permanently deletes \(secretToDelete?.path ?? "") from OpenBao.")
             }
         }
     }
@@ -166,24 +160,23 @@ struct VaultHomeView: View {
             SecretDetailView(store: store, path: item.path)
         } label: {
             HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(folderTint(item.topFolder).opacity(0.14))
-                        .frame(width: 36, height: 36)
-                    Image(systemName: folderSymbol(item.topFolder))
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(folderTint(item.topFolder))
-                }
+                Image(systemName: folderSymbol(item.topFolder))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(folderTint(item.topFolder))
+                    .frame(width: 32, height: 32)
+                    .background(folderTint(item.topFolder).opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.displayName)
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(item.path)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if !item.parentPath.isEmpty {
+                        Text(item.parentPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .padding(.vertical, 2)
@@ -201,10 +194,10 @@ struct VaultHomeView: View {
         switch folder.lowercased() {
         case "ssh": return "terminal.fill"
         case "prod", "production": return "bolt.shield.fill"
-        case "fibe": return "cube.fill"
-        case "vibrez": return "waveform"
         case "personal": return "person.fill"
         case "work": return "briefcase.fill"
+        case "cloud", "aws", "gcp", "infra": return "cloud.fill"
+        case "api", "apps": return "key.horizontal.fill"
         default: return "key.fill"
         }
     }
@@ -213,98 +206,57 @@ struct VaultHomeView: View {
         switch folder.lowercased() {
         case "ssh": return .purple
         case "prod", "production": return .red
-        case "fibe": return .blue
-        case "vibrez": return .teal
         case "personal": return .green
-        case "other": return .orange
-        default: return .indigo
+        case "work": return .blue
+        case "cloud", "aws", "gcp", "infra": return .cyan
+        default:
+            let palette: [Color] = [.blue, .indigo, .teal, .orange, .mint]
+            let hash = folder.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+            return palette[hash % palette.count]
         }
     }
 }
 
-private struct FolderCategoryGrid: View {
+private struct FolderFilterBar: View {
     let totalCount: Int
     let folders: [(name: String, count: Int)]
     @Binding var selectedFolder: String?
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
-    ]
-
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 10) {
-            categoryCard(title: "All", count: totalCount, symbol: "key.fill", tint: .blue, isSelected: selectedFolder == nil) {
-                withAnimation(.snappy) { selectedFolder = nil }
-            }
-
-            ForEach(folders.prefix(5), id: \.name) { folder in
-                categoryCard(
-                    title: folder.name,
-                    count: folder.count,
-                    symbol: icon(for: folder.name),
-                    tint: tint(for: folder.name),
-                    isSelected: selectedFolder == folder.name
-                ) {
-                    withAnimation(.snappy) {
-                        selectedFolder = (selectedFolder == folder.name) ? nil : folder.name
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterPill(title: "All", count: totalCount, isSelected: selectedFolder == nil) {
+                    withAnimation(.snappy) { selectedFolder = nil }
+                }
+                ForEach(folders, id: \.name) { folder in
+                    filterPill(title: folder.name, count: folder.count, isSelected: selectedFolder == folder.name) {
+                        withAnimation(.snappy) {
+                            selectedFolder = (selectedFolder == folder.name) ? nil : folder.name
+                        }
                     }
                 }
             }
+            .padding(.horizontal, 4)
         }
     }
 
-    private func categoryCard(title: String, count: Int, symbol: String, tint: Color, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func filterPill(title: String, count: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    ZStack {
-                        Circle()
-                            .fill(isSelected ? .white.opacity(0.24) : tint.opacity(0.16))
-                            .frame(width: 30, height: 30)
-                        Image(systemName: symbol)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(isSelected ? .white : tint)
-                    }
-                    Spacer()
-                    Text("\(count)")
-                        .font(.title3.bold())
-                        .foregroundStyle(isSelected ? .white : .primary)
-                }
-
+            HStack(spacing: 5) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isSelected ? .white : .secondary)
-                    .lineLimit(1)
+                    .font(.subheadline.weight(.medium))
+                Text("\(count)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .foregroundStyle(isSelected ? .white : .primary)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isSelected ? tint : Color(.secondarySystemGroupedBackground))
+                Capsule()
+                    .fill(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func icon(for name: String) -> String {
-        switch name.lowercased() {
-        case "ssh": return "terminal.fill"
-        case "prod": return "bolt.shield.fill"
-        case "fibe": return "cube.fill"
-        case "vibrez": return "waveform"
-        case "other": return "folder.fill"
-        default: return "folder.fill"
-        }
-    }
-
-    private func tint(for name: String) -> Color {
-        switch name.lowercased() {
-        case "ssh": return .purple
-        case "prod": return .red
-        case "fibe": return .blue
-        case "vibrez": return .teal
-        case "other": return .orange
-        default: return .indigo
-        }
     }
 }

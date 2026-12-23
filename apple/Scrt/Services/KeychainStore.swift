@@ -27,7 +27,7 @@ enum KeychainError: LocalizedError {
 }
 
 final class KeychainStore: Sendable {
-    static let defaultService = "gg.fibe.scrt.vault"
+    static let defaultService = "com.viktorvsk.scrt.vault"
     static let sessionAccount = "kv-admin-session"
 
     private let service: String

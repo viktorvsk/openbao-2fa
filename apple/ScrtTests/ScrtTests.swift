@@ -86,10 +86,10 @@ final class ScrtTests: XCTestCase {
     }
 
     func testSecretPathItemFolders() {
-        let nested = SecretPathItem(path: "fibe/app-fibe-gg/admin")
-        XCTAssertEqual(nested.topFolder, "fibe")
-        XCTAssertEqual(nested.parentPath, "fibe/app-fibe-gg")
-        XCTAssertEqual(nested.displayName, "admin")
+        let nested = SecretPathItem(path: "work/payments/stripe")
+        XCTAssertEqual(nested.topFolder, "work")
+        XCTAssertEqual(nested.parentPath, "work/payments")
+        XCTAssertEqual(nested.displayName, "stripe")
 
         let root = SecretPathItem(path: "root-secret")
         XCTAssertEqual(root.topFolder, "General")

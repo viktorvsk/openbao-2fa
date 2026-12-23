@@ -201,25 +201,26 @@ enum VaultError: LocalizedError, Sendable {
     case rateLimited(String)
     case serverError(Int, String)
     case decodingError(String)
+    case transientNetwork(String)
     case network(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Invalid server URL. Please enter a full https:// URL."
+            return "Enter a valid server URL (e.g. https://vault.example.com)."
         case .sealed:
-            return "OpenBao is currently sealed. Unseal the vault to continue."
+            return "Vault is sealed. Unseal it to continue."
         case .unauthorized(let msg):
-            return msg.isEmpty ? "Session expired or token rejected. Please sign in again." : msg
+            return msg.isEmpty ? "Session expired. Please sign in again." : msg
         case .notFound(let msg):
             return msg.isEmpty ? "Secret not found." : msg
         case .rateLimited(let msg):
-            return msg.isEmpty ? "Too many requests. Please wait a moment and try again." : msg
+            return msg.isEmpty ? "Too many requests. Please wait a moment." : msg
         case .serverError(let code, let msg):
             return msg.isEmpty ? "Server returned HTTP \(code)." : msg
         case .decodingError(let msg):
             return "Unexpected server response: \(msg)"
-        case .network(let msg):
+        case .transientNetwork(let msg), .network(let msg):
             return msg
         }
     }
