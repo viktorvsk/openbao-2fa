@@ -3,8 +3,11 @@ services:
     image: quay.io/openbao/openbao:2.7.4
     command:
       - server
-      - -dev
-      - -dev-listen-address=0.0.0.0:8200
+    restart: unless-stopped
+    environment:
+      BAO_LOCAL_CONFIG: '{"storage":{"raft":{"path":"/openbao/file","node_id":"openbao_node_1"}},"listener":{"tcp":{"address":"0.0.0.0:8200","tls_disable":true}},"api_addr":"http://openbao:8200","cluster_addr":"http://openbao:8201","ui":true}'
+    volumes:
+      - openbao_data:/openbao/file
     expose:
       - "8200"
 
@@ -15,8 +18,15 @@ services:
     command: ["serve", "--listen", ":8080", "--bao-addr", "http://openbao:8200"]
     depends_on:
       - openbao
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       BAO_ADDR: http://openbao:8200
+      SCRT_PUBLIC_URL: https://openbao-2fa.fibe.live
+      SCRT_MOBILE_TOKEN_TTL: 720h
     labels:
       fibe.gg/repo_url: https://github.com/viktorvsk/openbao-2fa
       fibe.gg/branch: main
@@ -24,3 +34,6 @@ services:
       fibe.gg/port: "8080"
       fibe.gg/visibility: external
       fibe.gg/healthcheck_path: /healthz
+
+volumes:
+  openbao_data:

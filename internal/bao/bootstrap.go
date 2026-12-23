@@ -12,12 +12,17 @@ import (
 
 const (
 	OwnerEntityName      = "scrt-owner"
+	MobileEntityName     = "scrt-mobile"
 	OwnersGroupName      = "scrt-owners"
 	ApproverPolicyName   = "scrt-approver"
 	FallbackCGPolicyName = "scrt-cg-fallback"
 	SuperAdminPolicyName = "scrt-super-admin"
+	KVAdminPolicyName    = "scrt-kv-admin"
 	ApproverRoleName     = "scrt-approver"
+	KVAdminRoleName      = "scrt-kv-admin"
 	ClientRoleName       = "scrt-client"
+
+	DefaultKVAdminTTL = "720h" // 30 days
 )
 
 var slugSanitizer = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
@@ -42,6 +47,7 @@ type BootstrapResult struct {
 type KeyCreateOptions struct {
 	Name         string            // Required human/service identifier (e.g. "billing-app")
 	SuperAdmin   bool              // Grants full unrestricted access if true
+	KVAdmin      bool              // Grants KV v2 admin access only (default 720h TTL)
 	AllowedPaths []string          // Direct access secret paths without 2FA (e.g. "secret/data/billing/*")
 	Capabilities []string          // Capabilities on AllowedPaths (defaults to ["read", "list"])
 	TTL          string            // Optional token TTL (e.g. "720h")
@@ -94,7 +100,7 @@ func Bootstrap(ctx context.Context, addr, adminToken string, opts BootstrapOptio
 	}
 
 	// 3. Install ACL policies.
-	approverHCL := `
+	approverHCL := fmt.Sprintf(`
 path "sys/control-group/request" {
   capabilities = ["create", "update"]
 }
@@ -104,7 +110,16 @@ path "sys/control-group/authorize" {
 path "auth/token/revoke-accessor" {
   capabilities = ["update"]
 }
-`
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+path "auth/token/lookup-self" {
+  capabilities = ["read"]
+}
+path "auth/token/create/%s" {
+  capabilities = ["create", "update"]
+}
+`, KVAdminRoleName)
 	if err := client.Sys().PutPolicyWithContext(ctx, ApproverPolicyName, strings.TrimSpace(approverHCL)); err != nil {
 		return nil, fmt.Errorf("put %s policy: %w", ApproverPolicyName, err)
 	}
@@ -118,17 +133,28 @@ path "*" {
 		return nil, fmt.Errorf("put %s policy: %w", SuperAdminPolicyName, err)
 	}
 
+	kvAdminHCL := buildKVAdminPolicyHCL(kvMount)
+	if err := client.Sys().PutPolicyWithContext(ctx, KVAdminPolicyName, kvAdminHCL); err != nil {
+		return nil, fmt.Errorf("put %s policy: %w", KVAdminPolicyName, err)
+	}
+
 	fallbackHCL := buildFallbackControlGroupHCL(kvMount, wrapTTL, caps)
 	if err := client.Sys().PutPolicyWithContext(ctx, FallbackCGPolicyName, fallbackHCL); err != nil {
 		return nil, fmt.Errorf("put %s policy: %w", FallbackCGPolicyName, err)
 	}
 
-	// 4. Ensure Owner Identity Entity + Alias on token auth mount.
+	// 4. Ensure Owner and Mobile Identity Entities + Aliases on token auth mount.
 	ownerEntityID, err := ensureEntityWithTokenAlias(ctx, client, OwnerEntityName, tokenAccessor, map[string]string{
 		"role": "secret-owner",
 	})
 	if err != nil {
 		return nil, fmt.Errorf("ensure owner entity: %w", err)
+	}
+
+	if _, err := ensureEntityWithTokenAlias(ctx, client, MobileEntityName, tokenAccessor, map[string]string{
+		"role": "kv-admin-mobile",
+	}); err != nil {
+		return nil, fmt.Errorf("ensure mobile entity: %w", err)
 	}
 
 	// 5. Ensure "scrt-owners" Identity Group includes the Owner Entity.
@@ -145,6 +171,16 @@ path "*" {
 		"renewable":              true,
 	}); err != nil {
 		return nil, fmt.Errorf("configure approver token role: %w", err)
+	}
+
+	if _, err := client.Logical().WriteWithContext(ctx, "auth/token/roles/"+KVAdminRoleName, map[string]any{
+		"allowed_policies":       []string{KVAdminPolicyName},
+		"allowed_entity_aliases": []string{MobileEntityName, OwnerEntityName},
+		"orphan":                 true,
+		"renewable":              false,
+		"token_explicit_max_ttl": DefaultKVAdminTTL,
+	}); err != nil {
+		return nil, fmt.Errorf("configure kv-admin token role: %w", err)
 	}
 
 	if _, err := client.Logical().WriteWithContext(ctx, "auth/token/roles/"+ClientRoleName, map[string]any{
@@ -206,9 +242,12 @@ func CreateAPIKey(ctx context.Context, addr, adminToken string, opts KeyCreateOp
 	}
 
 	var policies []string
-	if opts.SuperAdmin {
+	switch {
+	case opts.SuperAdmin:
 		policies = []string{SuperAdminPolicyName}
-	} else {
+	case opts.KVAdmin:
+		policies = []string{KVAdminPolicyName}
+	default:
 		policies = []string{FallbackCGPolicyName}
 		if len(opts.AllowedPaths) > 0 {
 			caps := opts.Capabilities
@@ -224,13 +263,22 @@ func CreateAPIKey(ctx context.Context, addr, adminToken string, opts KeyCreateOp
 		}
 	}
 
+	ttl := strings.TrimSpace(opts.TTL)
+	if opts.KVAdmin && ttl == "" {
+		ttl = DefaultKVAdminTTL
+	}
+
 	req := map[string]any{
 		"policies":     policies,
 		"entity_alias": name,
 		"display_name": name,
 	}
-	if opts.TTL != "" {
-		req["ttl"] = opts.TTL
+	if ttl != "" {
+		req["ttl"] = ttl
+	}
+	if opts.KVAdmin {
+		req["renewable"] = false
+		req["explicit_max_ttl"] = ttl
 	}
 	if len(opts.Meta) > 0 {
 		req["meta"] = opts.Meta
@@ -392,6 +440,42 @@ func ensureOwnersGroup(ctx context.Context, client *openbao.Client, groupName, o
 		return asString(created.Data["id"]), nil
 	}
 	return "", nil
+}
+
+func buildKVAdminPolicyHCL(kvMount string) string {
+	return strings.TrimSpace(fmt.Sprintf(`
+path "%s/data/*" {
+  capabilities = ["create", "read", "update", "delete", "list"]
+}
+
+path "%s/metadata" {
+  capabilities = ["read", "list"]
+}
+
+path "%s/metadata/*" {
+  capabilities = ["read", "list", "delete"]
+}
+
+path "%s/delete/*" {
+  capabilities = ["update"]
+}
+
+path "%s/undelete/*" {
+  capabilities = ["update"]
+}
+
+path "%s/destroy/*" {
+  capabilities = ["update"]
+}
+
+path "auth/token/lookup-self" {
+  capabilities = ["read"]
+}
+
+path "auth/token/revoke-self" {
+  capabilities = ["update"]
+}
+`, kvMount, kvMount, kvMount, kvMount, kvMount, kvMount))
 }
 
 func buildFallbackControlGroupHCL(kvMount, wrapTTL string, caps []string) string {

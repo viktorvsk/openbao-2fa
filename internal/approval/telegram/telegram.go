@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/viktorvsk/openbao-2fa/internal/approval"
+	"github.com/viktorvsk/openbao-2fa/internal/mobileauth"
 )
 
 const defaultAPIBase = "https://api.telegram.org"
@@ -36,6 +37,14 @@ type Config struct {
 	Logger         *slog.Logger
 }
 
+// LoginHandler handles owner-only Telegram login approvals and /login commands.
+type LoginHandler struct {
+	Approve          func(ctx context.Context, challengeID string) (verifyCode string, err error)
+	Deny             func(ctx context.Context, challengeID string) (verifyCode string, err error)
+	IssueDirectLogin func(ctx context.Context, actor string) (wrapToken string, wrapTTL int, pairURL string, err error)
+	TokenTTL         string
+}
+
 // Strategy implements approval.Strategy using Telegram inline-keyboard messages and long-polling.
 type Strategy struct {
 	cfg        Config
@@ -45,6 +54,9 @@ type Strategy struct {
 
 	mu            sync.RWMutex
 	shortAccessor map[string]string // fallback only if an accessor exceeds Telegram's 64-byte callback_data limit
+
+	loginMu      sync.RWMutex
+	loginHandler *LoginHandler
 }
 
 // New constructs a Telegram approval Strategy.
@@ -88,6 +100,50 @@ func New(cfg Config) (*Strategy, error) {
 
 func (s *Strategy) Name() string {
 	return "telegram"
+}
+
+// SetLoginHandler registers callbacks for owner-only mobile app logins via Telegram.
+func (s *Strategy) SetLoginHandler(h LoginHandler) {
+	s.loginMu.Lock()
+	s.loginHandler = &h
+	s.loginMu.Unlock()
+}
+
+// NotifyLogin sends an interactive mobile app login approval card strictly to the owner's chat.
+func (s *Strategy) NotifyLogin(ctx context.Context, req mobileauth.LoginRequest) error {
+	var sb strings.Builder
+	sb.WriteString("📱 <b>scrt App Login Requested</b>\n\n")
+	fmt.Fprintf(&sb, "🔑 <b>Verify Code:</b> <code>%s</code>\n", html.EscapeString(req.VerifyCode))
+	fmt.Fprintf(&sb, "📲 <b>Device:</b> <code>%s</code>\n", html.EscapeString(req.DeviceName))
+	ttl := req.TokenTTL
+	if ttl == "" {
+		ttl = "720h"
+	}
+	fmt.Fprintf(&sb, "🔐 <b>Scope:</b> <code>scrt-kv-admin</code> (expires in %s)\n", html.EscapeString(ttl))
+	if req.ClientIP != "" {
+		fmt.Fprintf(&sb, "🌐 <b>IP:</b> <code>%s</code>\n", html.EscapeString(req.ClientIP))
+	}
+	if req.UserAgent != "" {
+		fmt.Fprintf(&sb, "🖥 <b>UA:</b> <code>%s</code>\n", html.EscapeString(req.UserAgent))
+	}
+	sb.WriteString("\n<i>Confirm the code above matches your app screen before approving.</i>")
+
+	payload := map[string]any{
+		"chat_id":                  s.cfg.ChatID,
+		"text":                     sb.String(),
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+		"reply_markup": map[string]any{
+			"inline_keyboard": [][]map[string]string{
+				{
+					{"text": "✅ Approve Login", "callback_data": "la:" + req.ChallengeID},
+					{"text": "❌ Deny", "callback_data": "ld:" + req.ChallengeID},
+				},
+			},
+		},
+	}
+
+	return s.callAPI(ctx, "sendMessage", payload, nil)
 }
 
 // Notify sends an HTML message with Approve / Deny inline buttons to the owner's Telegram chat.
@@ -149,6 +205,9 @@ func (s *Strategy) Run(ctx context.Context, handler approval.DecisionHandler) er
 			}
 			if u.CallbackQuery != nil {
 				s.handleCallback(ctx, u.CallbackQuery, handler)
+			}
+			if u.Message != nil {
+				s.handleMessage(ctx, u.Message)
 			}
 		}
 	}
@@ -328,6 +387,11 @@ func (s *Strategy) handleCallback(ctx context.Context, cb *telegramCallbackQuery
 		return
 	}
 
+	if strings.HasPrefix(cb.Data, "la:") || strings.HasPrefix(cb.Data, "ld:") {
+		s.handleLoginCallback(ctx, cb)
+		return
+	}
+
 	action, accessor, ok := s.decodeCallbackToken(cb.Data)
 	if !ok {
 		_ = s.answerCallback(ctx, cb.ID, "⚠️ Unknown or expired button payload", true)
@@ -384,6 +448,187 @@ func (s *Strategy) isAuthorizedUser(cb *telegramCallbackQuery) bool {
 		return slices.Contains(s.cfg.AllowedUserIDs, cb.From.ID)
 	}
 	return false
+}
+
+func (s *Strategy) isAuthorizedMessage(msg *telegramMessage) bool {
+	if msg == nil || msg.From == nil || msg.Chat.ID != s.cfg.ChatID {
+		return false
+	}
+	if len(s.cfg.AllowedUserIDs) > 0 {
+		return slices.Contains(s.cfg.AllowedUserIDs, msg.From.ID)
+	}
+	return false
+}
+
+func (s *Strategy) handleLoginCallback(ctx context.Context, cb *telegramCallbackQuery) {
+	s.loginMu.RLock()
+	lh := s.loginHandler
+	s.loginMu.RUnlock()
+
+	ackCtx, ackCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer ackCancel()
+
+	if lh == nil {
+		_ = s.answerCallback(ackCtx, cb.ID, "⚠️ Mobile login handler not configured", true)
+		return
+	}
+
+	actor := formatTelegramActor(cb.From)
+	nowStr := time.Now().Local().Format("15:04:05 MST")
+
+	if strings.HasPrefix(cb.Data, "la:") {
+		challengeID := strings.TrimPrefix(cb.Data, "la:")
+		if lh.Approve == nil {
+			_ = s.answerCallback(ackCtx, cb.ID, "⚠️ Approve handler not configured", true)
+			return
+		}
+		code, err := lh.Approve(ctx, challengeID)
+		if err != nil {
+			s.logger.Warn("mobile login approve failed", "error", err)
+			_ = s.answerCallback(ackCtx, cb.ID, fmt.Sprintf("⚠️ %v", err), true)
+			return
+		}
+		statusLine := fmt.Sprintf("✅ <b>LOGIN APPROVED</b> (%s) by %s at %s", html.EscapeString(code), html.EscapeString(actor), html.EscapeString(nowStr))
+		_ = s.answerCallback(ackCtx, cb.ID, "✅ Login approved! Return to the scrt app.", false)
+		s.appendDecisionToMessage(ackCtx, cb.Message, code, statusLine)
+		return
+	}
+
+	if strings.HasPrefix(cb.Data, "ld:") {
+		challengeID := strings.TrimPrefix(cb.Data, "ld:")
+		if lh.Deny == nil {
+			_ = s.answerCallback(ackCtx, cb.ID, "⚠️ Deny handler not configured", true)
+			return
+		}
+		code, err := lh.Deny(ctx, challengeID)
+		if err != nil {
+			_ = s.answerCallback(ackCtx, cb.ID, fmt.Sprintf("⚠️ %v", err), true)
+			return
+		}
+		statusLine := fmt.Sprintf("❌ <b>LOGIN DENIED</b> (%s) by %s at %s", html.EscapeString(code), html.EscapeString(actor), html.EscapeString(nowStr))
+		_ = s.answerCallback(ackCtx, cb.ID, "❌ Login denied.", false)
+		s.appendDecisionToMessage(ackCtx, cb.Message, code, statusLine)
+	}
+}
+
+func (s *Strategy) handleMessage(ctx context.Context, msg *telegramMessage) {
+	if !s.isAuthorizedMessage(msg) {
+		var uid int64
+		var uname string
+		if msg != nil && msg.From != nil {
+			uid = msg.From.ID
+			uname = msg.From.Username
+		}
+		s.logger.Warn("unauthorized telegram message ignored", "user_id", uid, "username", uname)
+		return
+	}
+
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return
+	}
+	fields := strings.Fields(text)
+	cmd := strings.ToLower(fields[0])
+	if at := strings.IndexByte(cmd, '@'); at > 0 {
+		cmd = cmd[:at]
+	}
+
+	isLogin := cmd == "/login" || (cmd == "/start" && len(fields) > 1 && strings.EqualFold(fields[1], "login"))
+	if isLogin {
+		s.handleDirectLoginCommand(ctx, msg)
+		return
+	}
+
+	if cmd == "/start" || cmd == "/help" {
+		_ = s.callAPI(ctx, "sendMessage", map[string]any{
+			"chat_id":    s.cfg.ChatID,
+			"parse_mode": "HTML",
+			"text":       "🔐 <b>scrt Owner Bot</b>\n\n• Send <code>/login</code> to generate a 2-minute single-use link to sign into your scrt iOS app (30d KV-admin token).\n• Out-of-scope secret access and app login prompts will appear here with Approve/Deny buttons.",
+		}, nil)
+	}
+}
+
+func (s *Strategy) handleDirectLoginCommand(ctx context.Context, msg *telegramMessage) {
+	s.loginMu.RLock()
+	lh := s.loginHandler
+	s.loginMu.RUnlock()
+
+	if lh == nil || lh.IssueDirectLogin == nil {
+		_ = s.callAPI(ctx, "sendMessage", map[string]any{
+			"chat_id": s.cfg.ChatID,
+			"text":    "⚠️ Mobile login is not enabled on this server.",
+		}, nil)
+		return
+	}
+
+	actor := formatTelegramActor(*msg.From)
+	wrapTok, wrapTTL, pairURL, err := lh.IssueDirectLogin(ctx, actor)
+	if err != nil {
+		_ = s.callAPI(ctx, "sendMessage", map[string]any{
+			"chat_id":    s.cfg.ChatID,
+			"parse_mode": "HTML",
+			"text":       fmt.Sprintf("⚠️ <b>Could not issue login token:</b> %s", html.EscapeString(err.Error())),
+		}, nil)
+		return
+	}
+
+	ttlLabel := lh.TokenTTL
+	if ttlLabel == "" {
+		ttlLabel = "720h"
+	}
+	var sb strings.Builder
+	sb.WriteString("🔑 <b>scrt App Single-Use Login</b>\n\n")
+	fmt.Fprintf(&sb, "• <b>Scope:</b> <code>scrt-kv-admin</code> (%s)\n", html.EscapeString(ttlLabel))
+	fmt.Fprintf(&sb, "• <b>Expires in:</b> %ds (single-use; burns on first unwrap)\n\n", wrapTTL)
+	fmt.Fprintf(&sb, "<b>Wrap token (tap to copy):</b>\n<code>%s</code>\n\n", html.EscapeString(wrapTok))
+	sb.WriteString("<i>This message auto-deletes when the wrap token expires.</i>")
+
+	payload := map[string]any{
+		"chat_id":                  s.cfg.ChatID,
+		"text":                     sb.String(),
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+	}
+	if pairURL != "" {
+		payload["reply_markup"] = map[string]any{
+			"inline_keyboard": [][]map[string]string{
+				{
+					{"text": "📱 Open in scrt App", "url": pairURL},
+				},
+			},
+		}
+	}
+
+	var sent struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := s.callAPI(ctx, "sendMessage", payload, &sent); err != nil {
+		s.logger.Error("failed to send direct login reply", "error", err)
+		return
+	}
+
+	// Best-effort cleanup of the login message after the wrap token expires.
+	if sent.MessageID != 0 {
+		deleteAfter := time.Duration(wrapTTL) * time.Second
+		if deleteAfter <= 0 || deleteAfter > 5*time.Minute {
+			deleteAfter = 2 * time.Minute
+		}
+		go func(chatID, msgID int64, delay time.Duration) {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.callAPI(delCtx, "deleteMessage", map[string]any{
+				"chat_id":    chatID,
+				"message_id": msgID,
+			}, nil)
+		}(s.cfg.ChatID, sent.MessageID, deleteAfter)
+	}
 }
 
 func (s *Strategy) answerCallback(ctx context.Context, callbackID, text string, alert bool) error {
@@ -462,13 +707,13 @@ func (s *Strategy) callAPI(ctx context.Context, method string, payload any, resu
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return err
+		return s.redactError(err)
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return err
+		return s.redactError(err)
 	}
 
 	var env struct {
@@ -488,6 +733,14 @@ func (s *Strategy) callAPI(ctx context.Context, method string, payload any, resu
 		}
 	}
 	return nil
+}
+
+func (s *Strategy) redactError(err error) error {
+	if err == nil || s.cfg.BotToken == "" {
+		return err
+	}
+	msg := strings.ReplaceAll(err.Error(), s.cfg.BotToken, "[REDACTED]")
+	return errors.New(msg)
 }
 
 func formatTelegramActor(u telegramUser) string {

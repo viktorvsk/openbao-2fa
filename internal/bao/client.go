@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	openbao "github.com/openbao/openbao/api/v2"
 )
@@ -31,6 +32,13 @@ type CallerTokenInfo struct {
 	EntityID    string
 	Policies    []string
 	Meta        map[string]string
+}
+
+// WrappedToken holds the response-wrapped token returned by OpenBao.
+type WrappedToken struct {
+	Token    string
+	Accessor string
+	TTL      int
 }
 
 // ApproverClient wraps the official OpenBao SDK for Control Group inspection,
@@ -157,6 +165,80 @@ func (c *ApproverClient) LookupCallerToken(ctx context.Context, callerToken stri
 		Policies:    asStringSlice(sec.Data["policies"]),
 		Meta:        asStringMap(sec.Data["meta"]),
 	}, nil
+}
+
+// IsSealed checks OpenBao's unauthenticated /v1/sys/seal-status endpoint.
+func (c *ApproverClient) IsSealed(ctx context.Context) (bool, error) {
+	status, err := c.baseClient.Sys().SealStatusWithContext(ctx)
+	if err != nil {
+		return false, fmt.Errorf("seal status: %w", err)
+	}
+	return status.Sealed, nil
+}
+
+// CreateKVAdminWrappedToken asks OpenBao to mint a non-renewable KV-admin token (capped at 720h)
+// wrapped inside a single-use cubbyhole wrapping token so scrt never sees the plaintext token.
+func (c *ApproverClient) CreateKVAdminWrappedToken(ctx context.Context, deviceName, tokenTTL, wrapTTL string) (*WrappedToken, error) {
+	if c.approverToken == "" {
+		return nil, errors.New("approver token is not configured")
+	}
+	if strings.TrimSpace(tokenTTL) == "" {
+		tokenTTL = DefaultKVAdminTTL
+	}
+	if strings.TrimSpace(wrapTTL) == "" {
+		wrapTTL = "120s"
+	}
+	cloned, err := c.baseClient.Clone()
+	if err != nil {
+		return nil, fmt.Errorf("clone openbao client: %w", err)
+	}
+	cloned.SetToken(c.approverToken)
+	cloned.SetWrappingLookupFunc(func(_, _ string) string {
+		return wrapTTL
+	})
+
+	meta := map[string]string{
+		"auth": "telegram-owner",
+	}
+	if d := strings.TrimSpace(deviceName); d != "" {
+		meta["device"] = d
+	}
+
+	sec, err := cloned.Logical().WriteWithContext(ctx, "auth/token/create/"+KVAdminRoleName, map[string]any{
+		"policies":         []string{KVAdminPolicyName},
+		"entity_alias":     MobileEntityName,
+		"display_name":     MobileEntityName,
+		"ttl":              tokenTTL,
+		"explicit_max_ttl": tokenTTL,
+		"renewable":        false,
+		"meta":             meta,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mint wrapped kv-admin token: %w", err)
+	}
+	if sec == nil || sec.WrapInfo == nil || sec.WrapInfo.Token == "" {
+		return nil, errors.New("openbao returned empty wrap_info for kv-admin token")
+	}
+	return &WrappedToken{
+		Token:    sec.WrapInfo.Token,
+		Accessor: sec.WrapInfo.Accessor,
+		TTL:      sec.WrapInfo.TTL,
+	}, nil
+}
+
+// RenewSelf renews the periodic BAO_APPROVER_TOKEN so long-running scrt instances do not expire.
+func (c *ApproverClient) RenewSelf(ctx context.Context) (time.Duration, error) {
+	if c.approverToken == "" {
+		return 0, errors.New("approver token is not configured")
+	}
+	sec, err := c.baseClient.Auth().Token().RenewSelfWithContext(ctx, 0)
+	if err != nil {
+		return 0, fmt.Errorf("renew approver token: %w", err)
+	}
+	if sec == nil || sec.Auth == nil {
+		return 0, nil
+	}
+	return time.Duration(sec.Auth.LeaseDuration) * time.Second, nil
 }
 
 func asString(v any) string {

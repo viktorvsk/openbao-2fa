@@ -19,6 +19,7 @@ import (
 	"github.com/viktorvsk/openbao-2fa/internal/approval/telegram"
 	"github.com/viktorvsk/openbao-2fa/internal/bao"
 	"github.com/viktorvsk/openbao-2fa/internal/mcp"
+	"github.com/viktorvsk/openbao-2fa/internal/mobileauth"
 	"github.com/viktorvsk/openbao-2fa/internal/proxy"
 	"github.com/viktorvsk/openbao-2fa/internal/unwrap"
 )
@@ -50,6 +51,8 @@ func main() {
 		err = runDecision(ctx, false, os.Args[2:])
 	case "telegram-whoami":
 		err = runTelegramWhoAmI(ctx, os.Args[2:])
+	case "backup":
+		err = runBackup(ctx, os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -74,6 +77,7 @@ Usage:
   scrt key create       Mint a Super Admin or Scoped API key (OpenBao token + Identity Entity)
   scrt approve <acc>    Approve a pending Control Group request from CLI
   scrt deny <acc>       Deny & revoke a pending Control Group request from CLI
+  scrt backup <cmd>     Asymmetric encrypted backup & restore (keygen/export/restore/snapshot)
   scrt telegram-whoami  Print your TELEGRAM_CHAT_ID when you message your bot
 `)
 }
@@ -96,6 +100,7 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	bootstrapAdminToken := fs.String("bootstrap-admin-token", firstNonEmpty(os.Getenv("BAO_BOOTSTRAP_ADMIN_TOKEN"), os.Getenv("BAO_DEV_ROOT_TOKEN_ID")), "Optional admin/root token to auto-bootstrap OpenBao on startup when BAO_APPROVER_TOKEN is unset")
 	bootstrapKVMount := fs.String("bootstrap-kv-mount", envOrDefault("BAO_KV_MOUNT", "secret"), "KV v2 mount path when auto-bootstrapping")
 	bootstrapWrapTTL := fs.String("bootstrap-wrap-ttl", envOrDefault("BAO_CG_WRAP_TTL", "10m"), "Control Group wrap TTL when auto-bootstrapping")
+	mobileTokenTTL := fs.String("mobile-token-ttl", envOrDefault("SCRT_MOBILE_TOKEN_TTL", bao.DefaultKVAdminTTL), "TTL for Telegram-approved mobile KV-admin tokens (default 720h / 30 days)")
 	requireReason := fs.Bool("require-reason", envBool("SCRT_REQUIRE_REASON"), "Reject out-of-scope requests missing X-Reason header")
 
 	providers := registeredProviders()
@@ -127,19 +132,22 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 			"fallback_policy", res.FallbackPolicy,
 		)
 	}
+	var approver *bao.ApproverClient
 	if resolvedApproverToken == "" {
-		return errors.New("missing --approver-token (BAO_APPROVER_TOKEN) or --bootstrap-admin-token (BAO_BOOTSTRAP_ADMIN_TOKEN); run 'scrt bootstrap' first")
-	}
-
-	approver, err := bao.NewApproverClient(*baoAddr, resolvedApproverToken)
-	if err != nil {
-		return err
+		logger.Warn("BAO_APPROVER_TOKEN is unset; running in setup/proxy-only mode (2FA approvals and Telegram login disabled until BAO_APPROVER_TOKEN is configured)")
+	} else {
+		var err error
+		approver, err = bao.NewApproverClient(*baoAddr, resolvedApproverToken)
+		if err != nil {
+			return err
+		}
 	}
 
 	activeStrategies := []approval.Strategy{
 		logstrategy.New(logger),
 	}
 	var enabledRemote []string
+	var tgStrategy *telegram.Strategy
 	for _, p := range providers {
 		st, enabled, err := p.Build(logger)
 		if err != nil {
@@ -148,6 +156,9 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 		if enabled {
 			activeStrategies = append(activeStrategies, st)
 			enabledRemote = append(enabledRemote, st.Name())
+			if tg, ok := st.(*telegram.Strategy); ok {
+				tgStrategy = tg
+			}
 		}
 	}
 	if len(enabledRemote) == 0 {
@@ -158,6 +169,30 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 
 	composite := approval.NewMulti(logger, activeStrategies...)
 	broker := approval.NewBroker()
+
+	var loginNotifier mobileauth.Notifier
+	var loginMinter mobileauth.TokenMinter
+	if approver != nil {
+		loginMinter = baoMinterAdapter{client: approver}
+	}
+	if tgStrategy != nil && approver != nil {
+		loginNotifier = tgStrategy
+	}
+	mobileAuthMgr := mobileauth.New(mobileauth.Config{
+		Minter:    loginMinter,
+		Notifier:  loginNotifier,
+		PublicURL: *publicURL,
+		TokenTTL:  *mobileTokenTTL,
+		Logger:    logger,
+	})
+	if tgStrategy != nil && approver != nil {
+		tgStrategy.SetLoginHandler(telegram.LoginHandler{
+			Approve:          mobileAuthMgr.Approve,
+			Deny:             mobileAuthMgr.Deny,
+			IssueDirectLogin: mobileAuthMgr.IssueDirectLogin,
+			TokenTTL:         mobileAuthMgr.TokenTTL(),
+		})
+	}
 
 	proxyHandler, err := proxy.New(proxy.Config{
 		UpstreamAddr:  *baoAddr,
@@ -182,17 +217,22 @@ func runServe(ctx context.Context, logger *slog.Logger, args []string) error {
 	unwrapHandler := unwrap.NewHandler(*baoAddr)
 
 	mux := http.NewServeMux()
+	mobileAuthMgr.RegisterRoutes(mux)
 	mux.Handle("/mcp", mcpHandler)
 	mux.Handle("/mcp/", mcpHandler)
 	mux.Handle("/unwrap/", unwrapHandler)
 	mux.Handle("/", proxyHandler)
 
-	go func() {
-		_ = composite.Run(ctx, broker.WrapHandler(approval.DecisionHandler{
-			Approve: approver.AuthorizeControlGroup,
-			Deny:    approver.DenyControlGroup,
-		}))
-	}()
+	if approver != nil {
+		go runApproverRenewer(ctx, approver, logger)
+
+		go func() {
+			_ = composite.Run(ctx, broker.WrapHandler(approval.DecisionHandler{
+				Approve: approver.AuthorizeControlGroup,
+				Deny:    approver.DenyControlGroup,
+			}))
+		}()
+	}
 
 	srv := &http.Server{
 		Addr:              *listenAddr,
@@ -267,6 +307,7 @@ func runKey(ctx context.Context, args []string) error {
 	adminToken := fs.String("admin-token", firstNonEmpty(os.Getenv("BAO_ADMIN_TOKEN"), os.Getenv("BAO_TOKEN")), "OpenBao root/admin token")
 	name := fs.String("name", "", "Caller name shown in Telegram (e.g. 'billing-service')")
 	superAdmin := fs.Bool("super-admin", false, "Grant full unrestricted Super Admin access")
+	kvAdmin := fs.Bool("kv-admin", false, "Grant KV v2 admin access only (default 720h / 30d non-renewable TTL)")
 	capsRaw := fs.String("capabilities", "read,list", "Comma-separated capabilities on --allow paths")
 	ttl := fs.String("ttl", "", "Optional token TTL (e.g. '720h')")
 
@@ -306,6 +347,7 @@ func runKey(ctx context.Context, args []string) error {
 	res, err := bao.CreateAPIKey(ctx, *baoAddr, *adminToken, bao.KeyCreateOptions{
 		Name:         *name,
 		SuperAdmin:   *superAdmin,
+		KVAdmin:      *kvAdmin,
 		AllowedPaths: allowed,
 		Capabilities: caps,
 		TTL:          *ttl,
@@ -316,8 +358,11 @@ func runKey(ctx context.Context, args []string) error {
 	}
 
 	mode := "Scoped + Telegram 2FA fallback"
-	if *superAdmin {
+	switch {
+	case *superAdmin:
 		mode = "Super Admin (unrestricted)"
+	case *kvAdmin:
+		mode = "KV Admin (secrets only, non-renewable)"
 	}
 	fmt.Printf("✅ Created OpenBao API key (%s)\n", mode)
 	fmt.Printf("   Entity ID : %s\n", res.EntityID)
@@ -497,4 +542,54 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+type baoMinterAdapter struct {
+	client *bao.ApproverClient
+}
+
+func (a baoMinterAdapter) IsSealed(ctx context.Context) (bool, error) {
+	return a.client.IsSealed(ctx)
+}
+
+func (a baoMinterAdapter) CreateKVAdminWrappedToken(ctx context.Context, deviceName, tokenTTL, wrapTTL string) (*mobileauth.WrappedToken, error) {
+	w, err := a.client.CreateKVAdminWrappedToken(ctx, deviceName, tokenTTL, wrapTTL)
+	if err != nil {
+		return nil, err
+	}
+	return &mobileauth.WrappedToken{
+		Token:    w.Token,
+		Accessor: w.Accessor,
+		TTL:      w.TTL,
+	}, nil
+}
+
+// runApproverRenewer periodically renews the periodic BAO_APPROVER_TOKEN so long-running
+// deployments never silently lose Telegram approval / login minting access after 32 days.
+func runApproverRenewer(ctx context.Context, approver *bao.ApproverClient, logger *slog.Logger) {
+	if approver == nil {
+		return
+	}
+	nextWait := 1 * time.Minute
+	for {
+		timer := time.NewTimer(nextWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		renewCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		lease, err := approver.RenewSelf(renewCtx)
+		cancel()
+		if err != nil {
+			// OpenBao may be sealed or temporarily restarting; retry soon without crashing.
+			logger.Warn("approver token renew-self failed (will retry)", "error", err)
+			nextWait = 5 * time.Minute
+			continue
+		}
+		logger.Info("renewed BAO_APPROVER_TOKEN", "lease_duration", lease.String())
+		nextWait = 12 * time.Hour
+	}
 }

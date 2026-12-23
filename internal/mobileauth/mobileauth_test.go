@@ -1,0 +1,123 @@
+package mobileauth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeMinter struct {
+	sealed bool
+	token  string
+}
+
+func (f *fakeMinter) IsSealed(context.Context) (bool, error) { return f.sealed, nil }
+func (f *fakeMinter) CreateKVAdminWrappedToken(_ context.Context, _, _, _ string) (*WrappedToken, error) {
+	return &WrappedToken{Token: f.token, Accessor: "acc-123", TTL: 120}, nil
+}
+
+type fakeNotifier struct {
+	mu   sync.Mutex
+	reqs []LoginRequest
+}
+
+func (f *fakeNotifier) NotifyLogin(_ context.Context, req LoginRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = append(f.reqs, req)
+	return nil
+}
+
+func TestMobileLoginApproveFlow(t *testing.T) {
+	minter := &fakeMinter{token: "hvs.wrap.test123"}
+	notifier := &fakeNotifier{}
+	mgr := New(Config{
+		Minter:       minter,
+		Notifier:     notifier,
+		PublicURL:    "https://openbao-2fa.fibe.live",
+		ChallengeTTL: 10 * time.Second,
+		PollTimeout:  2 * time.Second,
+	})
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	// 1. Start login
+	startReq := httptest.NewRequest(http.MethodPost, "/auth/telegram/start", strings.NewReader(`{"device_name":"Viktor iPhone"}`))
+	startRec := httptest.NewRecorder()
+	mux.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start status = %d body=%s", startRec.Code, startRec.Body.String())
+	}
+
+	var startResp struct {
+		ChallengeID string `json:"challenge_id"`
+		PollSecret  string `json:"poll_secret"`
+		VerifyCode  string `json:"verify_code"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	if startResp.ChallengeID == "" || startResp.PollSecret == "" || len(startResp.VerifyCode) != 7 {
+		t.Fatalf("unexpected start response: %+v", startResp)
+	}
+
+	// 2. Approve asynchronously while polling
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		if _, err := mgr.Approve(context.Background(), startResp.ChallengeID); err != nil {
+			t.Errorf("Approve failed: %v", err)
+		}
+	}()
+
+	pollBody, _ := json.Marshal(map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"poll_secret":  startResp.PollSecret,
+	})
+	pollReq := httptest.NewRequest(http.MethodPost, "/auth/telegram/poll", bytes.NewReader(pollBody))
+	pollRec := httptest.NewRecorder()
+	mux.ServeHTTP(pollRec, pollReq)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("poll status = %d body=%s", pollRec.Code, pollRec.Body.String())
+	}
+
+	var pollResp struct {
+		Status    string `json:"status"`
+		WrapToken string `json:"wrap_token"`
+	}
+	if err := json.Unmarshal(pollRec.Body.Bytes(), &pollResp); err != nil {
+		t.Fatal(err)
+	}
+	if pollResp.Status != "approved" || pollResp.WrapToken != "hvs.wrap.test123" {
+		t.Fatalf("unexpected poll response: %+v", pollResp)
+	}
+
+	// 3. Re-polling the consumed challenge must return expired (single-claim).
+	pollReq2 := httptest.NewRequest(http.MethodPost, "/auth/telegram/poll", bytes.NewReader(pollBody))
+	pollRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(pollRec2, pollReq2)
+	if !strings.Contains(pollRec2.Body.String(), `"expired"`) {
+		t.Fatalf("expected consumed challenge to expire, got %s", pollRec2.Body.String())
+	}
+}
+
+func TestMobileLoginBlockedWhenSealed(t *testing.T) {
+	mgr := New(Config{
+		Minter:   &fakeMinter{sealed: true},
+		Notifier: &fakeNotifier{},
+	})
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/telegram/start", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when sealed, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}

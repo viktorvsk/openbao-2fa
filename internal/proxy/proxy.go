@@ -15,10 +15,12 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/viktorvsk/openbao-2fa/internal/approval"
 	"github.com/viktorvsk/openbao-2fa/internal/bao"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -62,6 +64,15 @@ type Handler struct {
 	target  *url.URL
 	reverse *httputil.ReverseProxy
 	logger  *slog.Logger
+
+	rateMu       sync.Mutex
+	strictLimits map[string]*ipRateEntry
+	unwrapLimits map[string]*ipRateEntry
+}
+
+type ipRateEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
 }
 
 // New creates a new thin reverse proxy Handler targeting an OpenBao server.
@@ -82,9 +93,11 @@ func New(cfg Config) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:    cfg,
-		target: target,
-		logger: logger,
+		cfg:          cfg,
+		target:       target,
+		logger:       logger,
+		strictLimits: make(map[string]*ipRateEntry),
+		unwrapLimits: make(map[string]*ipRateEntry),
 	}
 
 	rp := &httputil.ReverseProxy{
@@ -134,8 +147,16 @@ func New(cfg Config) (*Handler, error) {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+	if !h.checkRateLimit(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"errors":["rate limit exceeded; please slow down"]}`))
 		return
 	}
 	meta := requestMetadata{
@@ -150,6 +171,56 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.reverse.ServeHTTP(w, r.WithContext(ctx))
 }
 
+func (h *Handler) checkRateLimit(r *http.Request) bool {
+	p := r.URL.Path
+	switch {
+	case p == "/v1/sys/unseal" || p == "/v1/sys/init" ||
+		strings.HasPrefix(p, "/v1/auth/userpass/") ||
+		strings.HasPrefix(p, "/v1/auth/approle/") ||
+		strings.HasPrefix(p, "/v1/auth/ldap/"):
+		return h.allowIP(h.strictLimits, extractRateKey(r), rate.Every(2*time.Second), 15)
+	case p == "/v1/sys/wrapping/unwrap":
+		return h.allowIP(h.unwrapLimits, extractRateKey(r), rate.Limit(5), 60)
+	default:
+		return true
+	}
+}
+
+func (h *Handler) allowIP(bucket map[string]*ipRateEntry, key string, r rate.Limit, burst int) bool {
+	h.rateMu.Lock()
+	defer h.rateMu.Unlock()
+	now := time.Now()
+	if len(bucket) > 1024 {
+		for k, v := range bucket {
+			if now.Sub(v.lastSeen) > 30*time.Minute {
+				delete(bucket, k)
+			}
+		}
+	}
+	entry, exists := bucket[key]
+	if !exists {
+		entry = &ipRateEntry{limiter: rate.NewLimiter(r, burst)}
+		bucket[key] = entry
+	}
+	entry.lastSeen = now
+	return entry.limiter.Allow()
+}
+
+func extractRateKey(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
+			return first
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
 type wrapEnvelope struct {
 	WrapInfo *struct {
 		Token        string    `json:"token"`
@@ -161,6 +232,13 @@ type wrapEnvelope struct {
 }
 
 func (h *Handler) modifyResponse(resp *http.Response) error {
+	resp.Header.Set("X-Content-Type-Options", "nosniff")
+	resp.Header.Set("X-Frame-Options", "DENY")
+	resp.Header.Set("Referrer-Policy", "no-referrer")
+	if resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, "/v1/") {
+		resp.Header.Set("Cache-Control", "no-store")
+	}
+
 	if h.cfg.Approver == nil || h.cfg.Strategy == nil {
 		return nil
 	}

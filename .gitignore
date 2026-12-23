@@ -11,3 +11,15 @@ data/
 /scrt
 /openbao-2fa
 coverage.out
+
+# Encrypted backups & private keys (store outside git!)
+*.scrtbak
+*.key
+*backup-private*
+*unseal-keys*
+
+# Xcode / Swift build artifacts
+DerivedData/
+xcuserdata/
+*.xcarchive
+*.ipa
