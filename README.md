@@ -132,7 +132,7 @@ Multiple configured strategies run simultaneously via `approval.Multi`—notific
 {
   "mcpServers": {
     "secrets": {
-      "url": "https://openbao-2fa.fibe.live/mcp",
+      "url": "https://vault.example.com/mcp",
       "headers": {
         "Authorization": "Bearer <SCOPED_BAO_TOKEN>"
       }
@@ -180,25 +180,25 @@ open apple/Scrt.xcodeproj
 
 # 2a. Export a portable encrypted logical backup of all KV v2 secrets + scrt policies/entities
 ./scrt backup export \
-  --bao-addr https://openbao-2fa.fibe.live \
+  --bao-addr https://vault.example.com \
   --token "$BAO_TOKEN" \
   --pub ~/.scrt-backups/backup-public.pub \
   --out vault-kv-backup.scrtbak
 
 # 2b. Export a full encrypted OpenBao Raft database snapshot (entire OpenBao state)
 ./scrt backup snapshot \
-  --bao-addr https://openbao-2fa.fibe.live \
+  --bao-addr https://vault.example.com \
   --token "$BAO_ROOT_TOKEN" \
   --pub ~/.scrt-backups/backup-public.pub \
   --out vault-raft-snapshot.scrtbak
 
 # 3a. Verify or restore a logical KV backup with your private key
 ./scrt backup restore --key ~/.scrt-backups/backup-private.key --dry-run vault-kv-backup.scrtbak
-./scrt backup restore --bao-addr https://openbao-2fa.fibe.live --token "$BAO_ROOT_TOKEN" \
+./scrt backup restore --bao-addr https://vault.example.com --token "$BAO_ROOT_TOKEN" \
   --key ~/.scrt-backups/backup-private.key vault-kv-backup.scrtbak
 
 # 3b. Verify or force-restore a full Raft database snapshot with your private key
 ./scrt backup snapshot-restore --key ~/.scrt-backups/backup-private.key --dry-run vault-raft-snapshot.scrtbak
-./scrt backup snapshot-restore --bao-addr https://openbao-2fa.fibe.live --token "$BAO_ROOT_TOKEN" \
+./scrt backup snapshot-restore --bao-addr https://vault.example.com --token "$BAO_ROOT_TOKEN" \
   --key ~/.scrt-backups/backup-private.key vault-raft-snapshot.scrtbak
 ```

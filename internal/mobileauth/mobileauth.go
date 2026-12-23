@@ -201,6 +201,12 @@ func (m *Manager) Approve(ctx context.Context, challengeID string) (string, erro
 	ch.state = stateApproved
 	ch.wrapToken = wrapped.Token
 	ch.wrapTTL = wrapped.TTL
+	// Ensure the approved wrap token remains claimable for a full 2 minutes after
+	// approval so switching back from Telegram on iOS never races with expiry.
+	minExpiry := time.Now().Add(2 * time.Minute)
+	if ch.expiresAt.Before(minExpiry) {
+		ch.expiresAt = minExpiry
+	}
 	close(ch.doneCh)
 
 	m.logger.Info("approved mobile kv-admin login via telegram",
@@ -497,7 +503,7 @@ func (m *Manager) handlePairPage(w http.ResponseWriter, r *http.Request) {
     copyBtn.style.display = 'none';
     return;
   }
-  var deepLink = 'gg.fibe.scrt://pair?server=' + encodeURIComponent(server) + '&wrap=' + encodeURIComponent(wrap);
+  var deepLink = 'scrt://pair?server=' + encodeURIComponent(server) + '&wrap=' + encodeURIComponent(wrap);
   openBtn.href = deepLink;
   copyBtn.addEventListener('click', function() {
     navigator.clipboard.writeText(wrap).then(function() {
@@ -623,7 +629,7 @@ func resolveOrigin(r *http.Request, configured string) string {
 		host = r.Host
 	}
 	if host == "" {
-		return "https://openbao-2fa.fibe.live"
+		return "https://localhost:8080"
 	}
 	return scheme + "://" + host
 }

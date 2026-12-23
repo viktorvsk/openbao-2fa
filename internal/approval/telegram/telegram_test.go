@@ -321,7 +321,7 @@ func TestStrategy_OwnerOnlyLoginCommandAndCallback(t *testing.T) {
 			directRequests = append(directRequests, actor)
 			mu.Unlock()
 			doneDirect <- struct{}{}
-			return "hvs.wrap.direct", 120, "https://openbao-2fa.fibe.live/pair#hvs.wrap.direct", nil
+			return "hvs.wrap.direct", 120, "https://vault.example.com/pair#hvs.wrap.direct", nil
 		},
 	})
 

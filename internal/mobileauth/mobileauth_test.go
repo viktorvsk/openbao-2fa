@@ -40,7 +40,7 @@ func TestMobileLoginApproveFlow(t *testing.T) {
 	mgr := New(Config{
 		Minter:       minter,
 		Notifier:     notifier,
-		PublicURL:    "https://openbao-2fa.fibe.live",
+		PublicURL:    "https://vault.example.com",
 		ChallengeTTL: 10 * time.Second,
 		PollTimeout:  2 * time.Second,
 	})
@@ -119,5 +119,53 @@ func TestMobileLoginBlockedWhenSealed(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when sealed, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMobileLoginSurvivesDroppedPollWhileBackgrounded(t *testing.T) {
+	mgr := New(Config{
+		Minter:       &fakeMinter{token: "hvs.wrap.bg777"},
+		Notifier:     &fakeNotifier{},
+		PublicURL:    "https://vault.example.com",
+		ChallengeTTL: 10 * time.Second,
+		PollTimeout:  2 * time.Second,
+	})
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+
+	startReq := httptest.NewRequest(http.MethodPost, "/auth/telegram/start", strings.NewReader(`{"device_name":"iPhone"}`))
+	startRec := httptest.NewRecorder()
+	mux.ServeHTTP(startRec, startReq)
+
+	var startResp struct {
+		ChallengeID string `json:"challenge_id"`
+		PollSecret  string `json:"poll_secret"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &startResp)
+
+	// Simulate iOS suspending socket and cancelling the first poll request.
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	pollBody, _ := json.Marshal(map[string]string{
+		"challenge_id": startResp.ChallengeID,
+		"poll_secret":  startResp.PollSecret,
+	})
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		bgCancel()
+	}()
+	droppedReq := httptest.NewRequest(http.MethodPost, "/auth/telegram/poll", bytes.NewReader(pollBody)).WithContext(bgCtx)
+	mux.ServeHTTP(httptest.NewRecorder(), droppedReq)
+
+	// User approves in Telegram while app is backgrounded.
+	if _, err := mgr.Approve(context.Background(), startResp.ChallengeID); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// User returns to foreground and app resumes polling.
+	resumeReq := httptest.NewRequest(http.MethodPost, "/auth/telegram/poll", bytes.NewReader(pollBody))
+	resumeRec := httptest.NewRecorder()
+	mux.ServeHTTP(resumeRec, resumeReq)
+	if !strings.Contains(resumeRec.Body.String(), `"hvs.wrap.bg777"`) {
+		t.Fatalf("expected resumed poll to claim approved wrap token, got %s", resumeRec.Body.String())
 	}
 }
