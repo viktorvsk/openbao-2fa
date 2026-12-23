@@ -6,6 +6,12 @@ struct SecretEditorView: View {
         case edit(SecretDetail)
     }
 
+    private enum FocusField: Hashable {
+        case path
+        case key(UUID)
+        case value(UUID)
+    }
+
     @Bindable var store: VaultStore
     let mode: Mode
     var onSaved: (() -> Void)? = nil
@@ -18,6 +24,7 @@ struct SecretEditorView: View {
     @State private var generatorFieldID: UUID?
     @State private var showingDotEnvSheet: Bool = false
     @State private var dotEnvInput: String = ""
+    @FocusState private var focusedField: FocusField?
 
     private var isEditing: Bool {
         if case .edit = mode { return true }
@@ -48,7 +55,14 @@ struct SecretEditorView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
+                        .submitLabel(.next)
+                        .focused($focusedField, equals: .path)
                         .disabled(isEditing)
+                        .onSubmit {
+                            if let first = fields.first {
+                                focusedField = .key(first.id)
+                            }
+                        }
 
                     if !isEditing && !store.existingFolders.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -71,63 +85,82 @@ struct SecretEditorView: View {
                     }
                 }
 
-                Section("Key / Value") {
-                    ForEach($fields) { $field in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 12) {
-                                TextField("KEY_NAME", text: $field.key)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
+                ForEach(Array($fields.enumerated()), id: \.element.id) { index, $field in
+                    Section {
+                        LabeledContent("Key") {
+                            TextField("e.g. API_KEY", text: $field.key)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .multilineTextAlignment(.trailing)
+                                .font(.system(.body, design: .monospaced))
+                                .submitLabel(.next)
+                                .focused($focusedField, equals: .key(field.id))
+                                .onSubmit {
+                                    focusedField = .value(field.id)
+                                }
+                        }
 
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Value")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if field.value.isEmpty {
+                                    Button {
+                                        if let pasted = ClipboardManager.pasteString() {
+                                            field.value = pasted
+                                        }
+                                    } label: {
+                                        Label("Paste", systemImage: "doc.on.clipboard")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                                 Button {
                                     generatorFieldID = field.id
                                 } label: {
-                                    Image(systemName: "wand.and.stars")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.tint)
+                                    Label("Generate", systemImage: "wand.and.stars")
+                                        .font(.caption.weight(.medium))
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Generate Password")
-
-                                Button {
-                                    field.isMultiline.toggle()
-                                } label: {
-                                    Image(systemName: field.isMultiline ? "text.alignleft" : "text.justify.left")
-                                        .font(.subheadline)
-                                        .foregroundStyle(field.isMultiline ? Color.accentColor : Color.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Toggle Multiline")
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
 
-                            if field.isMultiline {
-                                TextEditor(text: $field.value)
-                                    .font(.system(.footnote, design: .monospaced))
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .frame(minHeight: 76)
-                            } else {
-                                TextField("Value", text: $field.value)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(field.isSensitive ? .system(.body, design: .monospaced) : .body)
-                            }
+                            TextField("Enter secret value", text: $field.value, axis: .vertical)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(.body, design: .monospaced))
+                                .lineLimit(1...8)
+                                .focused($focusedField, equals: .value(field.id))
                         }
                         .padding(.vertical, 2)
-                    }
-                    .onDelete { offsets in
-                        fields.remove(atOffsets: offsets)
-                        if fields.isEmpty {
-                            fields.append(SecretField(key: "", value: ""))
+                    } header: {
+                        HStack {
+                            Text(fields.count > 1 ? "Field \(index + 1)" : "Field")
+                            Spacer()
+                            if fields.count > 1 {
+                                Button("Remove", role: .destructive) {
+                                    withAnimation(.snappy) {
+                                        fields.removeAll { $0.id == field.id }
+                                    }
+                                }
+                                .font(.caption)
+                                .textCase(nil)
+                            }
                         }
                     }
+                }
 
+                Section {
                     Button {
-                        fields.append(SecretField(key: "", value: ""))
+                        let newField = SecretField(key: "", value: "")
+                        withAnimation(.snappy) {
+                            fields.append(newField)
+                        }
+                        focusedField = .key(newField.id)
                     } label: {
-                        Label("Add Key", systemImage: "plus")
+                        Label("Add Field", systemImage: "plus.circle.fill")
                     }
                 }
 
@@ -139,6 +172,7 @@ struct SecretEditorView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(isEditing ? "Edit" : "New Secret")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -146,7 +180,19 @@ struct SecretEditorView: View {
                     Button("Cancel") { dismiss() }
                 }
 
-                ToolbarItemGroup(placement: .confirmationAction) {
+                // Always keep Save on the left and bare ellipsis on the very right for HIG consistency.
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        Task { await save() }
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                        } else {
+                            Text("Save").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isSaving || !canSave)
+
                     Menu {
                         Button {
                             dotEnvInput = ""
@@ -163,18 +209,12 @@ struct SecretEditorView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                     }
-                    .accessibilityLabel("Insert Helpers")
-
-                    Button {
-                        Task { await save() }
-                    } label: {
-                        if isSaving {
-                            ProgressView()
-                        } else {
-                            Text("Save").fontWeight(.semibold)
-                        }
-                    }
-                    .disabled(isSaving || !canSave)
+                    .accessibilityLabel("More Options")
+                }
+            }
+            .onAppear {
+                if !isEditing && pathText.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty {
+                    focusedField = .path
                 }
             }
             .sheet(isPresented: Binding(

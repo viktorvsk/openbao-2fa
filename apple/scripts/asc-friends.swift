@@ -247,12 +247,26 @@ if let build = selectedBuild {
         }
     }
 
-    let detail = ascCall("GET", "/v1/builds/\(buildID)/buildBetaDetail").json["data"] as? JSON ?? [:]
-    let internalState = attrs(detail)["internalBuildState"] as? String ?? "UNKNOWN"
-    let verifiedBuilds = items(ascCall("GET", "/v1/betaGroups/\(friendsID)/builds?limit=200"))
-    let inFriends = verifiedBuilds.contains { objID($0) == buildID }
-    let verifiedTesters = items(ascCall("GET", "/v1/betaGroups/\(friendsID)/betaTesters?limit=100"))
-    let testerAssigned = verifiedTesters.contains { (attrs($0)["email"] as? String)?.lowercased() == testerEmail.lowercased() }
+    var detail: JSON = [:]
+    var internalState = "UNKNOWN"
+    var inFriends = false
+    var testerAssigned = false
+
+    // Apple can take a few seconds after processingState=VALID to propagate hasAccessToAllBuilds.
+    let verifyAttempts = command == "publish" ? 8 : 1
+    for attempt in 1...verifyAttempts {
+        detail = ascCall("GET", "/v1/builds/\(buildID)/buildBetaDetail").json["data"] as? JSON ?? [:]
+        internalState = attrs(detail)["internalBuildState"] as? String ?? "UNKNOWN"
+        let verifiedBuilds = items(ascCall("GET", "/v1/betaGroups/\(friendsID)/builds?limit=200"))
+        inFriends = verifiedBuilds.contains { objID($0) == buildID }
+        let verifiedTesters = items(ascCall("GET", "/v1/betaGroups/\(friendsID)/betaTesters?limit=100"))
+        testerAssigned = verifiedTesters.contains { (attrs($0)["email"] as? String)?.lowercased() == testerEmail.lowercased() }
+
+        if (inFriends && testerAssigned && internalState == "IN_BETA_TESTING") || attempt == verifyAttempts {
+            break
+        }
+        Thread.sleep(forTimeInterval: 5)
+    }
 
     print("✅ Verification: inFriends=\(inFriends) testerAssigned=\(testerAssigned) internalBuildState=\(internalState)")
     if command == "publish" && (!inFriends || !testerAssigned) {

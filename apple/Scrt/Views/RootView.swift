@@ -25,9 +25,8 @@ struct RootView: View {
             store.handleScenePhaseChange(newPhase)
         }
         #if canImport(UIKit)
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            store.handleAppBecameActive()
-        }
+        // Only trigger active-state hooks on didBecomeActive (not willEnterForeground) so
+        // Face ID LAContext is never called while the window is still transitioning.
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             store.handleAppBecameActive()
         }
@@ -61,40 +60,64 @@ private struct BiometricLockView: View {
     @Bindable var store: VaultStore
 
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 0) {
             Spacer()
-            Image(systemName: BiometricAuthenticator.biometrySystemImage)
-                .font(.system(size: 52, weight: .semibold))
-                .foregroundStyle(.tint)
-                .symbolRenderingMode(.hierarchical)
 
-            Text("scrt is Locked")
-                .font(.title2.bold())
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.12))
+                        .frame(width: 84, height: 84)
+                    Image(systemName: "key.shield.fill")
+                        .font(.system(size: 38, weight: .semibold))
+                        .foregroundStyle(.tint)
+                        .symbolRenderingMode(.hierarchical)
+                }
+
+                VStack(spacing: 4) {
+                    Text("scrt")
+                        .font(.title2.bold())
+                    Text(store.isScanningBiometrics ? "Authenticating..." : "Locked")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             Button {
                 Task { await store.unlockWithBiometrics(automatic: false) }
             } label: {
-                Text("Unlock with \(BiometricAuthenticator.biometryLabel)")
-                    .fontWeight(.semibold)
-                    .frame(maxWidth: 260)
-                    .padding(.vertical, 10)
+                HStack(spacing: 8) {
+                    if store.isScanningBiometrics {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Image(systemName: BiometricAuthenticator.biometrySystemImage)
+                            .font(.body.weight(.semibold))
+                    }
+                    Text("Unlock with \(BiometricAuthenticator.biometryLabel)")
+                        .font(.body.weight(.semibold))
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .buttonBorderShape(.roundedRectangle(radius: 14))
+            .buttonBorderShape(.capsule)
+            .disabled(store.isScanningBiometrics)
+            .padding(.top, 28)
 
             Spacer()
 
             Button("Sign Out", role: .destructive) {
                 Task { await store.signOut(revokeRemote: false) }
             }
-            .font(.footnote)
-            .padding(.bottom, 20)
+            .font(.subheadline)
+            .padding(.bottom, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
         .task {
-            await store.unlockWithBiometrics(automatic: true)
+            store.scheduleAutomaticBiometricUnlock()
         }
     }
 }

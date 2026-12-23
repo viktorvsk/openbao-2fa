@@ -95,6 +95,12 @@ final class KeychainStore: Sendable {
     }
 }
 
+enum BiometricAuthOutcome: Sendable, Equatable {
+    case authenticated
+    case userCancelled
+    case retryableFailure
+}
+
 enum BiometricAuthenticator {
     static var biometryLabel: String {
         let context = LAContext()
@@ -124,17 +130,31 @@ enum BiometricAuthenticator {
         }
     }
 
-    static func authenticate(reason: String = "Unlock scrt vault") async -> Bool {
+    static func authenticate(reason: String = "Unlock scrt") async -> BiometricAuthOutcome {
         let context = LAContext()
         context.localizedFallbackTitle = "Use Passcode"
-        var error: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            // Simulator or device without passcode set.
-            return true
+        var canEvalError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canEvalError) else {
+            // Simulator or device without passcode configured.
+            return .authenticated
         }
         return await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
-                continuation.resume(returning: success)
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
+                if success {
+                    continuation.resume(returning: .authenticated)
+                    return
+                }
+                if let laError = error as? LAError {
+                    switch laError.code {
+                    case .userCancel:
+                        continuation.resume(returning: .userCancelled)
+                    default:
+                        // e.g. .appCancel, .systemCancel, .notInteractive during foreground transition
+                        continuation.resume(returning: .retryableFailure)
+                    }
+                } else {
+                    continuation.resume(returning: .retryableFailure)
+                }
             }
         }
     }

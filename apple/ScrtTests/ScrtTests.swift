@@ -173,8 +173,12 @@ final class ScrtTests: XCTestCase {
             keychain: testKeychain,
             clientFactory: { url in try OpenBaoClient(baseURLString: url, sessionConfiguration: cfg) },
             biometricAuth: {
-                promptCount.withLock { $0 += 1 }
-                return true
+                let n = promptCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                // Simulate first resume failing with retryable transition error, second succeeding.
+                return n == 2 ? .retryableFailure : .authenticated
             }
         )
         store.requireBiometrics = true
@@ -185,17 +189,21 @@ final class ScrtTests: XCTestCase {
         XCTAssertEqual(store.screenState, .ready)
         XCTAssertEqual(promptCount.withLock { $0 }, 1)
 
-        // Backgrounding locks the vault; returning to foreground automatically scans Face ID without button tap.
+        // Backgrounding locks the vault; a retryable transition failure must NOT permanently dismiss Face ID.
         store.handleScenePhaseChange(.background)
         XCTAssertEqual(store.screenState, .biometricLock)
+
+        await store.unlockWithBiometrics(automatic: true)
+        XCTAssertEqual(store.screenState, .biometricLock)
+        XCTAssertEqual(promptCount.withLock { $0 }, 2)
 
         store.handleAppBecameActive()
         let deadline = Date().addingTimeInterval(3)
         while store.screenState != .ready && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(25))
+            try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertEqual(store.screenState, .ready)
-        XCTAssertEqual(promptCount.withLock { $0 }, 2)
+        XCTAssertEqual(promptCount.withLock { $0 }, 3)
     }
 }
 

@@ -59,6 +59,7 @@ final class VaultStore {
     var indexedKeysByPath: [String: [String]] = [:]
     var isIndexingKeys: Bool = false
     var isRefreshing: Bool = false
+    var isScanningBiometrics: Bool = false
     var errorBanner: String?
     var toast: ToastMessage?
 
@@ -69,16 +70,16 @@ final class VaultStore {
 
     private let keychain: KeychainStore
     private let clientFactory: (String) throws -> OpenBaoClient
-    private let biometricAuth: () async -> Bool
+    private let biometricAuth: () async -> BiometricAuthOutcome
     private var activeToken: String?
     private var activeScenePhase: ScenePhase = .active
     private var telegramPollTask: Task<Void, Never>?
     private var keyIndexTask: Task<Void, Never>?
+    private var biometricAutoTask: Task<Void, Never>?
     private var pendingTelegramExpiresAt: Date?
     private var pendingTelegramServerURL: String?
     private var isCompletingTelegramLogin: Bool = false
     private var lastPollRestartAt: Date = .distantPast
-    private var isAuthenticatingBiometrics: Bool = false
     private var biometricPromptDismissed: Bool = false
     private var toastTask: Task<Void, Never>?
     private var pendingDeepLinkWrap: (server: String?, wrapToken: String)?
@@ -86,7 +87,7 @@ final class VaultStore {
     init(
         keychain: KeychainStore = KeychainStore(),
         clientFactory: @escaping (String) throws -> OpenBaoClient = { try OpenBaoClient(baseURLString: $0) },
-        biometricAuth: @escaping () async -> Bool = { await BiometricAuthenticator.authenticate(reason: "Unlock scrt") }
+        biometricAuth: @escaping () async -> BiometricAuthOutcome = { await BiometricAuthenticator.authenticate(reason: "Unlock scrt") }
     ) {
         self.keychain = keychain
         self.clientFactory = clientFactory
@@ -162,19 +163,33 @@ final class VaultStore {
     }
 
     func unlockWithBiometrics(automatic: Bool = false) async {
-        guard !isAuthenticatingBiometrics else { return }
+        guard !isScanningBiometrics else { return }
         if automatic && biometricPromptDismissed { return }
 
-        isAuthenticatingBiometrics = true
-        let ok = await biometricAuth()
-        isAuthenticatingBiometrics = false
+        #if canImport(UIKit)
+        // Never invoke LAContext while the app is still in a background/inactive transition;
+        // iOS immediately fails evaluatePolicy with LAError.notInteractive if not active.
+        if automatic && UIApplication.shared.applicationState != .active {
+            return
+        }
+        #endif
 
-        guard ok else {
+        isScanningBiometrics = true
+        let outcome = await biometricAuth()
+        isScanningBiometrics = false
+
+        switch outcome {
+        case .authenticated:
+            biometricPromptDismissed = false
+        case .userCancelled:
             biometricPromptDismissed = true
             screenState = .biometricLock
             return
+        case .retryableFailure:
+            // Do NOT mark dismissed on system/transition interruption so didBecomeActive can retry.
+            screenState = .biometricLock
+            return
         }
-        biometricPromptDismissed = false
 
         if let pending = pendingDeepLinkWrap {
             pendingDeepLinkWrap = nil
@@ -187,7 +202,6 @@ final class VaultStore {
             kvMount = saved.kvMount
             activeToken = saved.token
             if !secretPaths.isEmpty {
-                // Show vault immediately on unlock, then refresh silently in background.
                 screenState = .ready
                 Task { await self.syncVaultAndSecrets() }
             } else {
@@ -205,6 +219,8 @@ final class VaultStore {
 
         switch phase {
         case .background:
+            biometricAutoTask?.cancel()
+            biometricAutoTask = nil
             if lockOnBackground && requireBiometrics && screenState == .ready {
                 keyIndexTask?.cancel()
                 keyIndexTask = nil
@@ -228,9 +244,9 @@ final class VaultStore {
     func handleAppBecameActive() {
         activeScenePhase = .active
 
-        // Automatically trigger Face ID when returning to a locked vault.
-        if screenState == .biometricLock && !biometricPromptDismissed && !isAuthenticatingBiometrics {
-            Task { await unlockWithBiometrics(automatic: true) }
+        // Automatically trigger Face ID once the window finishes becoming active.
+        if screenState == .biometricLock && !biometricPromptDismissed && !isScanningBiometrics {
+            scheduleAutomaticBiometricUnlock()
             return
         }
 
@@ -239,6 +255,18 @@ final class VaultStore {
                 return
             }
             resumeTelegramPolling(for: pending)
+        }
+    }
+
+    func scheduleAutomaticBiometricUnlock() {
+        guard screenState == .biometricLock, !biometricPromptDismissed, !isScanningBiometrics else { return }
+        biometricAutoTask?.cancel()
+        biometricAutoTask = Task { [weak self] in
+            // Short settle delay ensures iOS foreground animation finishes so LAContext never
+            // rejects the prompt with LAError.notInteractive.
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            await self.unlockWithBiometrics(automatic: true)
         }
     }
 
