@@ -114,53 +114,6 @@ struct SecretDetail: Sendable, Equatable {
     let customMetadata: [String: String]
 }
 
-enum SecretTemplate: String, CaseIterable, Identifiable {
-    case login = "Login"
-    case apiKey = "API Key"
-    case sshKey = "SSH Key"
-    case custom = "Custom"
-
-    var id: String { rawValue }
-
-    var systemImage: String {
-        switch self {
-        case .login: return "person.badge.key"
-        case .apiKey: return "key.horizontal"
-        case .sshKey: return "terminal"
-        case .custom: return "doc.plaintext"
-        }
-    }
-
-    func defaultFields() -> [SecretField] {
-        switch self {
-        case .login:
-            return [
-                SecretField(key: "username", value: ""),
-                SecretField(key: "password", value: ""),
-                SecretField(key: "url", value: ""),
-                SecretField(key: "notes", value: "", isMultiline: true)
-            ]
-        case .apiKey:
-            return [
-                SecretField(key: "api_key", value: ""),
-                SecretField(key: "endpoint", value: ""),
-                SecretField(key: "notes", value: "", isMultiline: true)
-            ]
-        case .sshKey:
-            return [
-                SecretField(key: "host", value: ""),
-                SecretField(key: "user", value: ""),
-                SecretField(key: "private_key", value: "", isMultiline: true),
-                SecretField(key: "public_key", value: "", isMultiline: true)
-            ]
-        case .custom:
-            return [
-                SecretField(key: "", value: "")
-            ]
-        }
-    }
-}
-
 struct TelegramLoginStart: Codable, Sendable {
     let challengeID: String
     let pollSecret: String

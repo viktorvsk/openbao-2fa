@@ -68,11 +68,11 @@ private struct BiometricLockView: View {
                 .foregroundStyle(.tint)
                 .symbolRenderingMode(.hierarchical)
 
-            Text("Locked")
+            Text("scrt is Locked")
                 .font(.title2.bold())
 
             Button {
-                Task { await store.unlockWithBiometrics() }
+                Task { await store.unlockWithBiometrics(automatic: false) }
             } label: {
                 Text("Unlock with \(BiometricAuthenticator.biometryLabel)")
                     .fontWeight(.semibold)
@@ -93,6 +93,9 @@ private struct BiometricLockView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemGroupedBackground))
+        .task {
+            await store.unlockWithBiometrics(automatic: true)
+        }
     }
 }
 

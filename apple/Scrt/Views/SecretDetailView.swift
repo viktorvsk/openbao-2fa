@@ -3,6 +3,7 @@ import SwiftUI
 struct SecretDetailView: View {
     @Bindable var store: VaultStore
     let path: String
+    var highlightQuery: String = ""
 
     @Environment(\.dismiss) private var dismiss
     @State private var detail: SecretDetail?
@@ -14,6 +15,23 @@ struct SecretDetailView: View {
 
     private var titleName: String {
         path.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    private var parentPath: String {
+        let parts = path.split(separator: "/")
+        guard parts.count > 1 else { return "" }
+        return parts.dropLast().joined(separator: "/")
+    }
+
+    private var normalizedHighlight: String {
+        highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func orderedFields(_ fields: [SecretField]) -> [SecretField] {
+        guard !normalizedHighlight.isEmpty else { return fields }
+        let matched = fields.filter { $0.key.lowercased().contains(normalizedHighlight) }
+        let rest = fields.filter { !$0.key.lowercased().contains(normalizedHighlight) }
+        return matched + rest
     }
 
     var body: some View {
@@ -35,13 +53,15 @@ struct SecretDetailView: View {
             } else if let detail {
                 List {
                     Section {
-                        ForEach(detail.fields) { field in
+                        ForEach(orderedFields(detail.fields)) { field in
                             fieldRow(field)
                         }
                     } header: {
-                        Text(detail.path)
-                            .textCase(nil)
-                            .font(.caption)
+                        if !parentPath.isEmpty {
+                            Text(parentPath)
+                                .textCase(nil)
+                                .font(.caption)
+                        }
                     } footer: {
                         if let updated = detail.createdTime {
                             Text("Version \(detail.version) · Updated \(updated.formatted(date: .abbreviated, time: .shortened))")
@@ -79,8 +99,9 @@ struct SecretDetailView: View {
                             Label("Delete", systemImage: "trash")
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Image(systemName: "ellipsis")
                     }
+                    .accessibilityLabel("More Options")
                 }
             }
         }
@@ -113,12 +134,13 @@ struct SecretDetailView: View {
     @ViewBuilder
     private func fieldRow(_ field: SecretField) -> some View {
         let isHidden = field.isSensitive && !revealedKeys.contains(field.key)
+        let isHighlighted = !normalizedHighlight.isEmpty && field.key.lowercased().contains(normalizedHighlight)
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
                 Text(field.key)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(isHighlighted ? .semibold : .medium))
+                    .foregroundStyle(isHighlighted ? Color.accentColor : Color.secondary)
 
                 Spacer()
 

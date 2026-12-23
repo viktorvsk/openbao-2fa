@@ -8,21 +8,12 @@ struct VaultHomeView: View {
     @State private var showingSettings: Bool = false
     @State private var secretToDelete: SecretPathItem?
 
-    private var filteredSecrets: [SecretPathItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.secretPaths.filter { item in
-            if let folder = selectedFolder, item.topFolder != folder {
-                return false
-            }
-            if query.isEmpty {
-                return true
-            }
-            return item.path.lowercased().contains(query)
-        }
+    private var searchMatches: [VaultStore.SearchMatch] {
+        store.searchMatches(query: searchText, folder: selectedFolder)
     }
 
     private var groupedByParent: [(folder: String, items: [SecretPathItem])] {
-        let dict = Dictionary(grouping: filteredSecrets) { item in
+        let dict = Dictionary(grouping: searchMatches.map(\.item)) { item in
             item.parentPath.isEmpty ? "General" : item.parentPath
         }
         return dict.keys
@@ -53,16 +44,20 @@ struct VaultHomeView: View {
                     }
                 }
 
-                if filteredSecrets.isEmpty && !store.isRefreshing {
+                if searchMatches.isEmpty && !store.isRefreshing {
                     ContentUnavailableView {
                         Label(
-                            searchText.isEmpty ? "No Passwords" : "No Results",
+                            searchText.isEmpty ? "No Secrets" : "No Results",
                             systemImage: searchText.isEmpty ? "key.slash" : "magnifyingglass"
                         )
                     } description: {
-                        Text(searchText.isEmpty
-                             ? "Tap + to add your first secret."
-                             : "Try a different search term.")
+                        if searchText.isEmpty {
+                            Text("Tap + to add your first secret.")
+                        } else if store.isIndexingKeys {
+                            Text("Indexing secret keys...")
+                        } else {
+                            Text("Try another path or key name.")
+                        }
                     } actions: {
                         if selectedFolder != nil {
                             Button("Show All") { selectedFolder = nil }
@@ -74,53 +69,43 @@ struct VaultHomeView: View {
                     .listRowBackground(Color.clear)
                 } else if !searchText.isEmpty {
                     Section {
-                        ForEach(filteredSecrets) { item in
-                            secretRow(item)
+                        ForEach(searchMatches) { match in
+                            secretRow(match.item, matchedKeys: match.matchedKeys)
                         }
                     }
                 } else {
                     ForEach(groupedByParent, id: \.folder) { group in
                         Section(group.folder) {
                             ForEach(group.items) { item in
-                                secretRow(item)
+                                secretRow(item, matchedKeys: [])
                             }
                         }
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(selectedFolder ?? "Passwords")
-            .searchable(text: $searchText, prompt: "Search")
+            .navigationTitle(selectedFolder ?? "Secrets")
+            .searchable(text: $searchText, prompt: "Search paths or keys")
             .refreshable {
                 await store.syncVaultAndSecrets()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if store.requireBiometrics {
-                        Button {
-                            store.lockNow()
-                        } label: {
-                            Image(systemName: "lock.fill")
-                        }
-                        .accessibilityLabel("Lock")
+                    Button {
+                        showingNewSecret = true
+                    } label: {
+                        Image(systemName: "plus")
                     }
+                    .accessibilityLabel("New Secret")
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingSettings = true
                     } label: {
                         Image(systemName: "gearshape")
                     }
                     .accessibilityLabel("Settings")
-
-                    Button {
-                        showingNewSecret = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .fontWeight(.semibold)
-                    }
-                    .accessibilityLabel("New Secret")
                 }
             }
             .sheet(isPresented: $showingNewSecret) {
@@ -155,15 +140,15 @@ struct VaultHomeView: View {
         }
     }
 
-    private func secretRow(_ item: SecretPathItem) -> some View {
+    private func secretRow(_ item: SecretPathItem, matchedKeys: [String]) -> some View {
         NavigationLink {
-            SecretDetailView(store: store, path: item.path)
+            SecretDetailView(store: store, path: item.path, highlightQuery: searchText)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: folderSymbol(item.topFolder))
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(folderTint(item.topFolder))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .background(folderTint(item.topFolder).opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -171,7 +156,13 @@ struct VaultHomeView: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if !item.parentPath.isEmpty {
+
+                    if !matchedKeys.isEmpty {
+                        Text(matchedKeys.prefix(3).joined(separator: ", "))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.tint)
+                            .lineLimit(1)
+                    } else if !item.parentPath.isEmpty {
                         Text(item.parentPath)
                             .font(.caption)
                             .foregroundStyle(.secondary)

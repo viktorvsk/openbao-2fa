@@ -9,12 +9,14 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("Account") {
-                    LabeledContent("Server", value: store.serverURL)
+                    LabeledContent("Server") {
+                        Text(store.serverURL)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                    }
                     if let info = store.tokenInfo {
                         LabeledContent("Session Expires", value: info.remainingDescription)
-                    }
-                    Button("Sign Out", role: .destructive) {
-                        showingSignOutConfirm = true
                     }
                 }
 
@@ -33,24 +35,41 @@ struct SettingsView: View {
                 }
 
                 Section("Vault") {
-                    if let status = store.sealStatus {
-                        LabeledContent("Status") {
-                            Label(status.sealed ? "Sealed" : "Unsealed", systemImage: status.sealed ? "lock.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(status.sealed ? .orange : .green)
-                        }
-                    }
-
                     Button {
                         dismiss()
                         Task { await store.openUnsealScreen() }
                     } label: {
-                        Label("Unseal Vault", systemImage: "lock.shield")
+                        HStack {
+                            Label("Vault Status", systemImage: "lock.shield")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if let status = store.sealStatus {
+                                Text(status.sealed ? "Sealed" : "Unsealed")
+                                    .foregroundStyle(status.sealed ? .orange : .green)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
 
                     if let webUI = store.webUIURL {
                         Link(destination: webUI) {
-                            Label("Open Web UI", systemImage: "safari")
+                            HStack {
+                                Label("Open Web UI", systemImage: "safari")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
+                    }
+                }
+
+                Section {
+                    Button("Sign Out", role: .destructive) {
+                        showingSignOutConfirm = true
                     }
                 }
             }

@@ -21,6 +21,12 @@ final class VaultStore {
         let systemImage: String
     }
 
+    struct SearchMatch: Identifiable, Hashable, Sendable {
+        var id: String { item.path }
+        let item: SecretPathItem
+        let matchedKeys: [String]
+    }
+
     var screenState: ScreenState = .loading
     var serverURL: String {
         didSet {
@@ -48,6 +54,10 @@ final class VaultStore {
     var sealStatus: SealStatus?
     var tokenInfo: TokenInfo?
     var secretPaths: [SecretPathItem] = []
+    /// In-memory key-name index (names only, never secret values, never persisted to disk)
+    /// so searching e.g. "Anth" immediately finds secrets containing `ANTHROPIC_API_KEY`.
+    var indexedKeysByPath: [String: [String]] = [:]
+    var isIndexingKeys: Bool = false
     var isRefreshing: Bool = false
     var errorBanner: String?
     var toast: ToastMessage?
@@ -59,22 +69,28 @@ final class VaultStore {
 
     private let keychain: KeychainStore
     private let clientFactory: (String) throws -> OpenBaoClient
+    private let biometricAuth: () async -> Bool
     private var activeToken: String?
     private var activeScenePhase: ScenePhase = .active
     private var telegramPollTask: Task<Void, Never>?
+    private var keyIndexTask: Task<Void, Never>?
     private var pendingTelegramExpiresAt: Date?
     private var pendingTelegramServerURL: String?
     private var isCompletingTelegramLogin: Bool = false
     private var lastPollRestartAt: Date = .distantPast
+    private var isAuthenticatingBiometrics: Bool = false
+    private var biometricPromptDismissed: Bool = false
     private var toastTask: Task<Void, Never>?
     private var pendingDeepLinkWrap: (server: String?, wrapToken: String)?
 
     init(
         keychain: KeychainStore = KeychainStore(),
-        clientFactory: @escaping (String) throws -> OpenBaoClient = { try OpenBaoClient(baseURLString: $0) }
+        clientFactory: @escaping (String) throws -> OpenBaoClient = { try OpenBaoClient(baseURLString: $0) },
+        biometricAuth: @escaping () async -> Bool = { await BiometricAuthenticator.authenticate(reason: "Unlock scrt") }
     ) {
         self.keychain = keychain
         self.clientFactory = clientFactory
+        self.biometricAuth = biometricAuth
         self.serverURL = UserDefaults.standard.string(forKey: "scrt.serverURL") ?? ""
         if UserDefaults.standard.object(forKey: "scrt.requireBiometrics") == nil {
             self.requireBiometrics = true
@@ -109,6 +125,10 @@ final class VaultStore {
         return true
     }
 
+    var isSignedIn: Bool {
+        activeToken != nil || (try? keychain.loadSession()) != nil
+    }
+
     // MARK: - Startup & Lifecycle
 
     func bootstrap() async {
@@ -118,8 +138,9 @@ final class VaultStore {
             serverURL = saved.serverURL
             kvMount = saved.kvMount
             if requireBiometrics {
+                biometricPromptDismissed = false
                 screenState = .biometricLock
-                await unlockWithBiometrics()
+                await unlockWithBiometrics(automatic: true)
                 return
             }
             activeToken = saved.token
@@ -140,12 +161,20 @@ final class VaultStore {
         }
     }
 
-    func unlockWithBiometrics() async {
-        let ok = await BiometricAuthenticator.authenticate(reason: "Unlock scrt")
+    func unlockWithBiometrics(automatic: Bool = false) async {
+        guard !isAuthenticatingBiometrics else { return }
+        if automatic && biometricPromptDismissed { return }
+
+        isAuthenticatingBiometrics = true
+        let ok = await biometricAuth()
+        isAuthenticatingBiometrics = false
+
         guard ok else {
+            biometricPromptDismissed = true
             screenState = .biometricLock
             return
         }
+        biometricPromptDismissed = false
 
         if let pending = pendingDeepLinkWrap {
             pendingDeepLinkWrap = nil
@@ -157,7 +186,13 @@ final class VaultStore {
             serverURL = saved.serverURL
             kvMount = saved.kvMount
             activeToken = saved.token
-            await syncVaultAndSecrets()
+            if !secretPaths.isEmpty {
+                // Show vault immediately on unlock, then refresh silently in background.
+                screenState = .ready
+                Task { await self.syncVaultAndSecrets() }
+            } else {
+                await syncVaultAndSecrets()
+            }
         } else if hasValidServerURL {
             await checkSealStatusForSignedOut()
         } else {
@@ -171,11 +206,12 @@ final class VaultStore {
         switch phase {
         case .background:
             if lockOnBackground && requireBiometrics && screenState == .ready {
+                keyIndexTask?.cancel()
+                keyIndexTask = nil
                 activeToken = nil
+                biometricPromptDismissed = false
                 screenState = .biometricLock
             }
-            // Cancel the in-flight TCP poll cleanly on backgrounding (keeping the pending
-            // challenge intact) so iOS never surfaces a stale socket drop error.
             if pendingTelegramLogin != nil && !isCompletingTelegramLogin {
                 telegramPollTask?.cancel()
                 telegramPollTask = nil
@@ -191,8 +227,14 @@ final class VaultStore {
 
     func handleAppBecameActive() {
         activeScenePhase = .active
+
+        // Automatically trigger Face ID when returning to a locked vault.
+        if screenState == .biometricLock && !biometricPromptDismissed && !isAuthenticatingBiometrics {
+            Task { await unlockWithBiometrics(automatic: true) }
+            return
+        }
+
         if let pending = pendingTelegramLogin, !isCompletingTelegramLogin {
-            // Coalesce back-to-back willEnterForeground + didBecomeActive + scenePhase(.active).
             if telegramPollTask != nil && Date().timeIntervalSince(lastPollRestartAt) < 1.0 {
                 return
             }
@@ -200,8 +242,6 @@ final class VaultStore {
         }
     }
 
-    /// Immediately fires a fresh poll for the pending Telegram login (called on foreground
-    /// resume or manual tap if the user wants to re-check right away).
     func checkTelegramApprovalNow() {
         guard let pending = pendingTelegramLogin, !isCompletingTelegramLogin else { return }
         lastPollRestartAt = .distantPast
@@ -210,8 +250,101 @@ final class VaultStore {
 
     func lockNow() {
         guard requireBiometrics else { return }
+        keyIndexTask?.cancel()
+        keyIndexTask = nil
         activeToken = nil
+        biometricPromptDismissed = true // Manual lock stays locked until user unlocks or re-enters app
         screenState = .biometricLock
+    }
+
+    // MARK: - Search (Matches Secret Paths AND Individual Key Names)
+
+    func searchMatches(query rawQuery: String, folder: String?) -> [SearchMatch] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let folderFiltered = secretPaths.filter { item in
+            if let folder, item.topFolder != folder {
+                return false
+            }
+            return true
+        }
+        guard !query.isEmpty else {
+            return folderFiltered.map { SearchMatch(item: $0, matchedKeys: []) }
+        }
+
+        var results: [SearchMatch] = []
+        for item in folderFiltered {
+            let pathMatches = item.path.lowercased().contains(query)
+            let keys = indexedKeysByPath[item.path] ?? []
+            let matchingKeys = keys.filter { $0.lowercased().contains(query) }
+            if pathMatches || !matchingKeys.isEmpty {
+                results.append(SearchMatch(item: item, matchedKeys: matchingKeys))
+            }
+        }
+        return results
+    }
+
+    private func startBackgroundKeyIndexing(token: String, paths: [SecretPathItem], client: OpenBaoClient) {
+        keyIndexTask?.cancel()
+        guard !paths.isEmpty else {
+            indexedKeysByPath = [:]
+            isIndexingKeys = false
+            return
+        }
+
+        let mount = kvMount
+        let targetPaths = paths.map(\.path)
+        let validSet = Set(targetPaths)
+        // Drop deleted paths immediately while retaining already-known keys during refresh.
+        indexedKeysByPath = indexedKeysByPath.filter { validSet.contains($0.key) }
+        isIndexingKeys = true
+
+        keyIndexTask = Task { [weak self] in
+            let maxConcurrency = 6
+            var iterator = targetPaths.makeIterator()
+            var discovered: [String: [String]] = [:]
+
+            await withTaskGroup(of: (String, [String]?).self) { group in
+                for _ in 0..<maxConcurrency {
+                    guard let next = iterator.next() else { break }
+                    group.addTask {
+                        if Task.isCancelled { return (next, nil) }
+                        let keys = try? await client.readSecret(token: token, path: next, kvMount: mount).fields.map(\.key)
+                        return (next, keys)
+                    }
+                }
+
+                for await (path, keys) in group {
+                    if Task.isCancelled { break }
+                    if let keys {
+                        discovered[path] = keys
+                        // Stream batches into UI so typing immediately benefits even mid-index.
+                        if discovered.count % 12 == 0 {
+                            let batch = discovered
+                            await MainActor.run { [weak self] in
+                                guard let self, !Task.isCancelled else { return }
+                                for (k, v) in batch { self.indexedKeysByPath[k] = v }
+                            }
+                        }
+                    }
+                    if let next = iterator.next() {
+                        group.addTask {
+                            if Task.isCancelled { return (next, nil) }
+                            let keys = try? await client.readSecret(token: token, path: next, kvMount: mount).fields.map(\.key)
+                            return (next, keys)
+                        }
+                    }
+                }
+            }
+
+            let finalDiscovered = discovered
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                for (k, v) in finalDiscovered {
+                    self.indexedKeysByPath[k] = v
+                }
+                self.isIndexingKeys = false
+            }
+        }
     }
 
     // MARK: - Deep Link (`scrt://pair?server=...&wrap=...`)
@@ -294,9 +427,17 @@ final class VaultStore {
         }
     }
 
+    func dismissUnsealScreen() {
+        if activeToken != nil {
+            screenState = .ready
+        } else {
+            screenState = .signedOut
+        }
+    }
+
     func submitUnsealShare(_ share: String) async throws -> SealStatus {
         errorBanner = nil
-        let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+        let client = try clientFactory(normalizedServerURL)
         let updated = try await client.submitUnsealKey(share)
         sealStatus = updated
         if updated.sealed {
@@ -314,7 +455,7 @@ final class VaultStore {
     }
 
     func resetUnseal() async throws -> SealStatus {
-        let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+        let client = try clientFactory(normalizedServerURL)
         let updated = try await client.resetUnsealProgress()
         sealStatus = updated
         screenState = .sealed(updated)
@@ -432,8 +573,6 @@ final class VaultStore {
                     isCompletingTelegramLogin = true
                     telegramLoginStatusMessage = "Signing in..."
                     do {
-                        // Do NOT cancel telegramPollTask while running inside it;
-                        // finish unwrap + lookupSelf + vault sync first, then clear pending state.
                         let clientToken = try await client.unwrapClientToken(wrapToken: wrapToken)
                         try await finishSignIn(token: clientToken, client: client)
                         clearPendingTelegramStateWithoutCancellingCurrentTask()
@@ -459,14 +598,12 @@ final class VaultStore {
                 }
             } catch VaultError.transientNetwork {
                 if Task.isCancelled { return }
-                // Keep polling across transient drops (switching to Telegram and returning).
                 try? await Task.sleep(for: .milliseconds(800))
                 continue
             } catch is CancellationError {
                 return
             } catch {
                 if Task.isCancelled { return }
-                // Retry briefly rather than silently abandoning the loop.
                 try? await Task.sleep(for: .seconds(1))
                 continue
             }
@@ -500,7 +637,6 @@ final class VaultStore {
                 return
             }
 
-            // Auto-detect whether this is a direct OpenBao token or a single-use wrap token.
             let resolvedToken: String
             do {
                 _ = try await client.lookupSelf(token: trimmed)
@@ -530,6 +666,8 @@ final class VaultStore {
 
     func signOut(revokeRemote: Bool = true) async {
         cancelTelegramLogin()
+        keyIndexTask?.cancel()
+        keyIndexTask = nil
         if revokeRemote, let token = activeToken, let client = try? clientFactory(normalizedServerURL) {
             await client.revokeSelf(token: token)
         }
@@ -537,6 +675,8 @@ final class VaultStore {
         activeToken = nil
         tokenInfo = nil
         secretPaths = []
+        indexedKeysByPath = [:]
+        isIndexingKeys = false
         errorBanner = nil
         screenState = .signedOut
         showToast("Signed out", systemImage: "rectangle.portrait.and.arrow.right")
@@ -568,6 +708,7 @@ final class VaultStore {
             tokenInfo = info
             secretPaths = paths
             screenState = .ready
+            startBackgroundKeyIndexing(token: token, paths: paths, client: client)
         } catch VaultError.sealed {
             if let client = try? clientFactory(normalizedServerURL),
                let status = try? await client.sealStatus() {
@@ -578,9 +719,11 @@ final class VaultStore {
             }
         } catch VaultError.unauthorized(let msg) {
             try? keychain.deleteSession()
+            keyIndexTask?.cancel()
             activeToken = nil
             tokenInfo = nil
             secretPaths = []
+            indexedKeysByPath = [:]
             screenState = .signedOut
             errorBanner = msg.isEmpty ? "Session expired. Sign in again." : msg
         } catch {
@@ -597,7 +740,9 @@ final class VaultStore {
         }
         do {
             let client = try clientFactory(normalizedServerURL)
-            return try await client.readSecret(token: token, path: path, kvMount: kvMount)
+            let detail = try await client.readSecret(token: token, path: path, kvMount: kvMount)
+            indexedKeysByPath[path] = detail.fields.map(\.key)
+            return detail
         } catch VaultError.sealed {
             await openUnsealScreen()
             throw VaultError.sealed(sealStatus)
@@ -615,6 +760,9 @@ final class VaultStore {
         do {
             let client = try clientFactory(normalizedServerURL)
             try await client.writeSecret(token: token, path: path, fields: fields, kvMount: kvMount)
+            indexedKeysByPath[path] = fields
+                .map { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             await syncVaultAndSecrets()
             showToast("Saved", systemImage: "checkmark.circle.fill")
         } catch VaultError.sealed {
@@ -631,6 +779,7 @@ final class VaultStore {
             let client = try clientFactory(normalizedServerURL)
             try await client.deleteSecret(token: token, path: path, kvMount: kvMount)
             secretPaths.removeAll { $0.path == path }
+            indexedKeysByPath.removeValue(forKey: path)
             showToast("Deleted", systemImage: "trash")
         } catch VaultError.sealed {
             await openUnsealScreen()

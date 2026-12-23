@@ -141,6 +141,61 @@ final class ScrtTests: XCTestCase {
         XCTAssertNil(store.pendingTelegramLogin)
         XCTAssertEqual(store.secretPaths.map(\.path), ["personal/github", "prod/stripe"])
         XCTAssertEqual(store.tokenInfo?.policies, ["scrt-kv-admin"])
+
+        // 6. Wait briefly for background key-name indexing and verify search by individual key name ("Anth").
+        let indexDeadline = Date().addingTimeInterval(3)
+        while store.indexedKeysByPath["prod/stripe"] == nil && Date() < indexDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let keyMatches = store.searchMatches(query: "Anth", folder: nil)
+        XCTAssertEqual(keyMatches.map(\.item.path), ["prod/stripe"])
+        XCTAssertEqual(keyMatches.first?.matchedKeys, ["ANTHROPIC_API_KEY"])
+    }
+
+    @MainActor
+    func testAutomaticFaceIDTriggersOnForegroundResume() async throws {
+        MockVaultURLProtocol.reset()
+        MockVaultURLProtocol.setApproved(true)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockVaultURLProtocol.self]
+
+        let testKeychain = KeychainStore(service: "com.viktorvsk.scrt.tests.\(UUID().uuidString)")
+        defer { try? testKeychain.deleteSession() }
+        try testKeychain.saveSession(StoredSession(
+            serverURL: "https://vault.test.local",
+            token: "hvs.kvadmin.e2e",
+            kvMount: "secret",
+            savedAt: Date()
+        ))
+
+        let promptCount = OSAllocatedUnfairLock(initialState: 0)
+        let store = VaultStore(
+            keychain: testKeychain,
+            clientFactory: { url in try OpenBaoClient(baseURLString: url, sessionConfiguration: cfg) },
+            biometricAuth: {
+                promptCount.withLock { $0 += 1 }
+                return true
+            }
+        )
+        store.requireBiometrics = true
+        store.lockOnBackground = true
+        store.serverURL = "https://vault.test.local"
+
+        await store.bootstrap()
+        XCTAssertEqual(store.screenState, .ready)
+        XCTAssertEqual(promptCount.withLock { $0 }, 1)
+
+        // Backgrounding locks the vault; returning to foreground automatically scans Face ID without button tap.
+        store.handleScenePhaseChange(.background)
+        XCTAssertEqual(store.screenState, .biometricLock)
+
+        store.handleAppBecameActive()
+        let deadline = Date().addingTimeInterval(3)
+        while store.screenState != .ready && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.screenState, .ready)
+        XCTAssertEqual(promptCount.withLock { $0 }, 2)
     }
 }
 
@@ -185,6 +240,10 @@ private final class MockVaultURLProtocol: URLProtocol, @unchecked Sendable {
             body = #"{"data":{"keys":["github"]}}"#
         case "/v1/secret/metadata/prod":
             body = #"{"data":{"keys":["stripe"]}}"#
+        case "/v1/secret/data/personal/github":
+            body = #"{"data":{"data":{"username":"alice","password":"pw"},"metadata":{"version":1}}}"#
+        case "/v1/secret/data/prod/stripe":
+            body = #"{"data":{"data":{"ANTHROPIC_API_KEY":"sk-ant-test","STRIPE_KEY":"sk_live"},"metadata":{"version":2}}}"#
         default:
             body = #"{"errors":["unexpected path \#(path)"]}"#
         }

@@ -13,7 +13,6 @@ struct SecretEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pathText: String
     @State private var fields: [SecretField]
-    @State private var selectedTemplate: SecretTemplate = .login
     @State private var isSaving: Bool = false
     @State private var errorMessage: String?
     @State private var generatorFieldID: UUID?
@@ -34,7 +33,7 @@ struct SecretEditorView: View {
         case .create(let initialFolder):
             let prefix = initialFolder.map { "\($0)/" } ?? ""
             _pathText = State(initialValue: prefix)
-            _fields = State(initialValue: SecretTemplate.login.defaultFields())
+            _fields = State(initialValue: [SecretField(key: "", value: "")])
         case .edit(let detail):
             _pathText = State(initialValue: detail.path)
             _fields = State(initialValue: detail.fields.isEmpty ? [SecretField(key: "", value: "")] : detail.fields)
@@ -44,8 +43,8 @@ struct SecretEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("personal/github", text: $pathText)
+                Section("Path") {
+                    TextField("folder/name", text: $pathText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
@@ -70,29 +69,13 @@ struct SecretEditorView: View {
                             .padding(.vertical, 2)
                         }
                     }
-                } header: {
-                    Text("Path")
                 }
 
-                if !isEditing {
-                    Section {
-                        Picker("Template", selection: $selectedTemplate) {
-                            ForEach([SecretTemplate.login, .apiKey, .custom]) { tpl in
-                                Text(tpl.rawValue).tag(tpl)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .onChange(of: selectedTemplate) { _, newValue in
-                            fields = newValue.defaultFields()
-                        }
-                    }
-                }
-
-                Section("Fields") {
+                Section("Key / Value") {
                     ForEach($fields) { $field in
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                TextField("Key", text: $field.key)
+                            HStack(spacing: 12) {
+                                TextField("KEY_NAME", text: $field.key)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .font(.caption.weight(.semibold))
@@ -144,7 +127,7 @@ struct SecretEditorView: View {
                     Button {
                         fields.append(SecretField(key: "", value: ""))
                     } label: {
-                        Label("Add Field", systemImage: "plus")
+                        Label("Add Key", systemImage: "plus")
                     }
                 }
 
@@ -156,22 +139,31 @@ struct SecretEditorView: View {
                     }
                 }
             }
-            .navigationTitle(isEditing ? "Edit" : "New Password")
+            .navigationTitle(isEditing ? "Edit" : "New Secret")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
+
                 ToolbarItemGroup(placement: .confirmationAction) {
-                    if !isEditing {
+                    Menu {
                         Button {
                             dotEnvInput = ""
                             showingDotEnvSheet = true
                         } label: {
-                            Image(systemName: "doc.on.clipboard")
+                            Label("Paste .env", systemImage: "doc.on.clipboard")
                         }
-                        .accessibilityLabel("Paste .env")
+
+                        Button {
+                            appendLoginFields()
+                        } label: {
+                            Label("Add Login Fields", systemImage: "person.badge.key")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
+                    .accessibilityLabel("Insert Helpers")
 
                     Button {
                         Task { await save() }
@@ -214,7 +206,7 @@ struct SecretEditorView: View {
                                 Button("Import") {
                                     let parsed = DotEnvParser.parse(dotEnvInput)
                                     if !parsed.isEmpty {
-                                        let nonEmpty = fields.filter { !$0.key.trimmingCharacters(in: .whitespaces).isEmpty && !$0.value.isEmpty }
+                                        let nonEmpty = fields.filter { !$0.key.trimmingCharacters(in: .whitespaces).isEmpty || !$0.value.isEmpty }
                                         fields = nonEmpty + parsed
                                     }
                                     showingDotEnvSheet = false
@@ -225,6 +217,19 @@ struct SecretEditorView: View {
                 }
                 .presentationDetents([.medium])
             }
+        }
+    }
+
+    private func appendLoginFields() {
+        let nonEmpty = fields.filter { !$0.key.trimmingCharacters(in: .whitespaces).isEmpty || !$0.value.isEmpty }
+        let existingKeys = Set(nonEmpty.map { $0.key.lowercased() })
+        var additions: [SecretField] = []
+        for key in ["username", "password", "url"] where !existingKeys.contains(key) {
+            additions.append(SecretField(key: key, value: ""))
+        }
+        fields = nonEmpty + additions
+        if fields.isEmpty {
+            fields = [SecretField(key: "", value: "")]
         }
     }
 

@@ -128,13 +128,11 @@ struct UnsealView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if !status.sealed {
-                        Button("Done") {
+                    Button(status.sealed ? "Close" : "Done") {
+                        if status.sealed {
+                            store.dismissUnsealScreen()
+                        } else {
                             Task { await store.bootstrap() }
-                        }
-                    } else {
-                        Button("Sign In") {
-                            store.screenState = .signedOut
                         }
                     }
                 }
@@ -151,8 +149,9 @@ struct UnsealView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Image(systemName: "ellipsis")
                     }
+                    .accessibilityLabel("Vault Options")
                 }
             }
         }
