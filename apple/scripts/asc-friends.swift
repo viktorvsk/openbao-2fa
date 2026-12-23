@@ -191,31 +191,19 @@ let groupTesters = items(ascCall("GET", "/v1/betaGroups/\(friendsID)/betaTesters
 let hasTester = groupTesters.contains { (attrs($0)["email"] as? String)?.lowercased() == testerEmail.lowercased() }
 if !hasTester && command == "publish" {
     print("  adding \(testerEmail) to \"\(groupName)\"...")
-    // First look up existing betaTester record by email across the team.
-    let foundTesters = items(ascCall("GET", "/v1/betaTesters?filter[email]=\(testerEmail)&limit=5"))
-    if let existingTester = foundTesters.first {
-        let tid = objID(existingTester)
-        let addResp = ascCall("POST", "/v1/betaGroups/\(friendsID)/relationships/betaTesters", body: [
-            "data": [["type": "betaTesters", "id": tid]]
-        ])
-        if (200..<300).contains(addResp.status) {
-            print("  ✅ Added existing tester \(testerEmail) (id=\(tid)) to \"\(groupName)\"")
-        }
-    } else {
-        let createResp = ascCall("POST", "/v1/betaTesters", body: [
-            "data": [
-                "type": "betaTesters",
-                "attributes": ["email": testerEmail],
-                "relationships": [
-                    "betaGroups": [
-                        "data": [["type": "betaGroups", "id": friendsID]]
-                    ]
+    let createResp = ascCall("POST", "/v1/betaTesters", body: [
+        "data": [
+            "type": "betaTesters",
+            "attributes": ["email": testerEmail],
+            "relationships": [
+                "betaGroups": [
+                    "data": [["type": "betaGroups", "id": friendsID]]
                 ]
             ]
-        ])
-        if (200..<300).contains(createResp.status) {
-            print("  ✅ Invited & added \(testerEmail) to \"\(groupName)\"")
-        }
+        ]
+    ])
+    if (200..<300).contains(createResp.status) {
+        print("  ✅ Added \(testerEmail) to \"\(groupName)\"")
     }
 } else if hasTester {
     print("  ✅ Tester \(testerEmail) is already in \"\(groupName)\"")
