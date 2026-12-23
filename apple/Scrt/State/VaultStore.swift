@@ -58,17 +58,23 @@ final class VaultStore {
     var telegramLoginStatusMessage: String?
 
     private let keychain: KeychainStore
+    private let clientFactory: (String) throws -> OpenBaoClient
     private var activeToken: String?
     private var activeScenePhase: ScenePhase = .active
     private var telegramPollTask: Task<Void, Never>?
     private var pendingTelegramExpiresAt: Date?
     private var pendingTelegramServerURL: String?
     private var isCompletingTelegramLogin: Bool = false
+    private var lastPollRestartAt: Date = .distantPast
     private var toastTask: Task<Void, Never>?
     private var pendingDeepLinkWrap: (server: String?, wrapToken: String)?
 
-    init(keychain: KeychainStore = KeychainStore()) {
+    init(
+        keychain: KeychainStore = KeychainStore(),
+        clientFactory: @escaping (String) throws -> OpenBaoClient = { try OpenBaoClient(baseURLString: $0) }
+    ) {
         self.keychain = keychain
+        self.clientFactory = clientFactory
         self.serverURL = UserDefaults.standard.string(forKey: "scrt.serverURL") ?? ""
         if UserDefaults.standard.object(forKey: "scrt.requireBiometrics") == nil {
             self.requireBiometrics = true
@@ -186,6 +192,10 @@ final class VaultStore {
     func handleAppBecameActive() {
         activeScenePhase = .active
         if let pending = pendingTelegramLogin, !isCompletingTelegramLogin {
+            // Coalesce back-to-back willEnterForeground + didBecomeActive + scenePhase(.active).
+            if telegramPollTask != nil && Date().timeIntervalSince(lastPollRestartAt) < 1.0 {
+                return
+            }
             resumeTelegramPolling(for: pending)
         }
     }
@@ -194,6 +204,7 @@ final class VaultStore {
     /// resume or manual tap if the user wants to re-check right away).
     func checkTelegramApprovalNow() {
         guard let pending = pendingTelegramLogin, !isCompletingTelegramLogin else { return }
+        lastPollRestartAt = .distantPast
         resumeTelegramPolling(for: pending)
     }
 
@@ -231,7 +242,7 @@ final class VaultStore {
         }
         errorBanner = nil
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -258,7 +269,7 @@ final class VaultStore {
             return
         }
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             screenState = status.sealed ? .sealed(status) : .signedOut
@@ -274,7 +285,7 @@ final class VaultStore {
         }
         errorBanner = nil
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             screenState = .sealed(status)
@@ -326,7 +337,7 @@ final class VaultStore {
         serverURL = targetURL
 
         do {
-            let client = try OpenBaoClient(baseURLString: targetURL)
+            let client = try clientFactory(targetURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -360,6 +371,16 @@ final class VaultStore {
         telegramLoginStatusMessage = nil
     }
 
+    private func clearPendingTelegramStateWithoutCancellingCurrentTask() {
+        telegramPollTask = nil
+        pendingTelegramLogin = nil
+        pendingTelegramExpiresAt = nil
+        pendingTelegramServerURL = nil
+        isCompletingTelegramLogin = false
+        isWaitingForTelegram = false
+        telegramLoginStatusMessage = nil
+    }
+
     private func resumeTelegramPolling(for start: TelegramLoginStart) {
         if isCompletingTelegramLogin { return }
         if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
@@ -368,12 +389,13 @@ final class VaultStore {
             return
         }
         telegramPollTask?.cancel()
+        lastPollRestartAt = Date()
         errorBanner = nil
         isWaitingForTelegram = true
         telegramLoginStatusMessage = "Approve in Telegram, then return here."
 
         let targetURL = pendingTelegramServerURL ?? normalizedServerURL
-        guard let client = try? OpenBaoClient(baseURLString: targetURL) else {
+        guard let client = try? clientFactory(targetURL) else {
             cancelTelegramLogin()
             errorBanner = VaultError.invalidURL.localizedDescription
             return
@@ -387,7 +409,7 @@ final class VaultStore {
     private func pollTelegramLoop(client: OpenBaoClient, start: TelegramLoginStart) async {
         while !Task.isCancelled {
             if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
-                cancelTelegramLogin()
+                clearPendingTelegramStateWithoutCancellingCurrentTask()
                 errorBanner = "Login request expired. Try again."
                 return
             }
@@ -403,30 +425,32 @@ final class VaultStore {
                 case "approved":
                     guard !isCompletingTelegramLogin else { return }
                     guard let wrapToken = poll.wrapToken, !wrapToken.isEmpty else {
-                        cancelTelegramLogin()
+                        clearPendingTelegramStateWithoutCancellingCurrentTask()
                         errorBanner = "Approval succeeded without a token."
                         return
                     }
                     isCompletingTelegramLogin = true
                     telegramLoginStatusMessage = "Signing in..."
                     do {
+                        // Do NOT cancel telegramPollTask while running inside it;
+                        // finish unwrap + lookupSelf + vault sync first, then clear pending state.
                         let clientToken = try await client.unwrapClientToken(wrapToken: wrapToken)
-                        cancelTelegramLogin()
                         try await finishSignIn(token: clientToken, client: client)
+                        clearPendingTelegramStateWithoutCancellingCurrentTask()
                         showToast("Signed in", systemImage: "checkmark.shield.fill")
                     } catch {
-                        cancelTelegramLogin()
+                        clearPendingTelegramStateWithoutCancellingCurrentTask()
                         errorBanner = error.localizedDescription
                     }
                     return
 
                 case "denied":
-                    cancelTelegramLogin()
+                    clearPendingTelegramStateWithoutCancellingCurrentTask()
                     errorBanner = "Login request was denied in Telegram."
                     return
 
                 case "expired":
-                    cancelTelegramLogin()
+                    clearPendingTelegramStateWithoutCancellingCurrentTask()
                     errorBanner = "Login request expired. Try again."
                     return
 
@@ -468,7 +492,7 @@ final class VaultStore {
         serverURL = targetURL
 
         do {
-            let client = try OpenBaoClient(baseURLString: targetURL)
+            let client = try clientFactory(targetURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -506,7 +530,7 @@ final class VaultStore {
 
     func signOut(revokeRemote: Bool = true) async {
         cancelTelegramLogin()
-        if revokeRemote, let token = activeToken, let client = try? OpenBaoClient(baseURLString: normalizedServerURL) {
+        if revokeRemote, let token = activeToken, let client = try? clientFactory(normalizedServerURL) {
             await client.revokeSelf(token: token)
         }
         try? keychain.deleteSession()
@@ -530,7 +554,7 @@ final class VaultStore {
         defer { isRefreshing = false }
 
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             let status = try await client.sealStatus()
             sealStatus = status
             if status.sealed {
@@ -545,7 +569,7 @@ final class VaultStore {
             secretPaths = paths
             screenState = .ready
         } catch VaultError.sealed {
-            if let client = try? OpenBaoClient(baseURLString: normalizedServerURL),
+            if let client = try? clientFactory(normalizedServerURL),
                let status = try? await client.sealStatus() {
                 sealStatus = status
                 screenState = .sealed(status)
@@ -572,7 +596,7 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             return try await client.readSecret(token: token, path: path, kvMount: kvMount)
         } catch VaultError.sealed {
             await openUnsealScreen()
@@ -589,7 +613,7 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             try await client.writeSecret(token: token, path: path, fields: fields, kvMount: kvMount)
             await syncVaultAndSecrets()
             showToast("Saved", systemImage: "checkmark.circle.fill")
@@ -604,7 +628,7 @@ final class VaultStore {
             throw VaultError.unauthorized("Not signed in.")
         }
         do {
-            let client = try OpenBaoClient(baseURLString: normalizedServerURL)
+            let client = try clientFactory(normalizedServerURL)
             try await client.deleteSecret(token: token, path: path, kvMount: kvMount)
             secretPaths.removeAll { $0.path == path }
             showToast("Deleted", systemImage: "trash")

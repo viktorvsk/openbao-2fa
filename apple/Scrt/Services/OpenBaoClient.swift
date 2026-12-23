@@ -4,7 +4,7 @@ actor OpenBaoClient {
     let baseURL: URL
     private let session: URLSession
 
-    init(baseURLString: String) throws {
+    init(baseURLString: String, sessionConfiguration: URLSessionConfiguration? = nil) throws {
         var normalized = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !normalized.isEmpty && !normalized.contains("://") {
@@ -19,7 +19,7 @@ actor OpenBaoClient {
         self.baseURL = url
 
         // Use an ephemeral session with zero disk caching or cookie storage for vault traffic.
-        let config = URLSessionConfiguration.ephemeral
+        let config = sessionConfiguration ?? URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieAcceptPolicy = .never

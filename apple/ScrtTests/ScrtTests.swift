@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import Scrt
 
@@ -96,4 +97,103 @@ final class ScrtTests: XCTestCase {
         XCTAssertEqual(root.parentPath, "")
         XCTAssertEqual(root.displayName, "root-secret")
     }
+
+    @MainActor
+    func testTelegramLoginEndToEndAcrossBackgroundSwitch() async throws {
+        MockVaultURLProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockVaultURLProtocol.self]
+
+        let testKeychain = KeychainStore(service: "com.viktorvsk.scrt.tests.\(UUID().uuidString)")
+        defer { try? testKeychain.deleteSession() }
+
+        let store = VaultStore(keychain: testKeychain) { url in
+            try OpenBaoClient(baseURLString: url, sessionConfiguration: cfg)
+        }
+        store.requireBiometrics = false
+        store.serverURL = "https://vault.test.local"
+
+        // 1. Start Telegram login -> enters pending state with verify code.
+        await store.startTelegramLogin()
+        XCTAssertEqual(store.pendingTelegramLogin?.verifyCode, "E2E-777")
+        XCTAssertNil(store.errorBanner)
+
+        // 2. Simulate user switching to Telegram (.background).
+        store.handleScenePhaseChange(.background)
+        XCTAssertNotNil(store.pendingTelegramLogin, "Pending login must survive backgrounding")
+
+        // 3. Server marks challenge approved while app is backgrounded.
+        MockVaultURLProtocol.setApproved(true)
+
+        // 4. Simulate rapid iOS foreground callbacks (willEnterForeground + didBecomeActive + scenePhase).
+        store.handleAppBecameActive()
+        store.handleAppBecameActive()
+        store.handleScenePhaseChange(.active)
+
+        // 5. Wait for unwrap + lookup-self + secret list to transition cleanly to .ready.
+        let deadline = Date().addingTimeInterval(5)
+        while store.screenState != .ready && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+
+        XCTAssertEqual(store.screenState, .ready, "Expected ready state, errorBanner=\(store.errorBanner ?? "nil")")
+        XCTAssertNil(store.errorBanner)
+        XCTAssertNil(store.pendingTelegramLogin)
+        XCTAssertEqual(store.secretPaths.map(\.path), ["personal/github", "prod/stripe"])
+        XCTAssertEqual(store.tokenInfo?.policies, ["scrt-kv-admin"])
+    }
+}
+
+private final class MockVaultURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = OSAllocatedUnfairLock(initialState: false)
+
+    static func reset() {
+        state.withLock { $0 = false }
+    }
+
+    static func setApproved(_ value: Bool) {
+        state.withLock { $0 = value }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let path = url.path
+        let isApproved = Self.state.withLock { $0 }
+
+        let body: String
+        switch path {
+        case "/v1/sys/seal-status":
+            body = #"{"type":"shamir","initialized":true,"sealed":false,"t":2,"n":3,"progress":0,"version":"2.7.4","storage_type":"raft"}"#
+        case "/auth/telegram/start":
+            body = #"{"challenge_id":"chal-e2e","poll_secret":"sec-e2e","verify_code":"E2E-777","expires_in":120,"token_ttl":"720h"}"#
+        case "/auth/telegram/poll":
+            if isApproved {
+                body = #"{"status":"approved","wrap_token":"hvs.wrap.e2e","wrap_ttl":120,"token_ttl":"720h"}"#
+            } else {
+                body = #"{"status":"pending","expires_in":115}"#
+            }
+        case "/v1/sys/wrapping/unwrap":
+            body = #"{"auth":{"client_token":"hvs.kvadmin.e2e","policies":["scrt-kv-admin"],"lease_duration":2592000,"renewable":false}}"#
+        case "/v1/auth/token/lookup-self":
+            body = #"{"data":{"display_name":"token-scrt-mobile","policies":["scrt-kv-admin"],"ttl":2592000,"renewable":false}}"#
+        case "/v1/secret/metadata":
+            body = #"{"data":{"keys":["personal/","prod/"]}}"#
+        case "/v1/secret/metadata/personal":
+            body = #"{"data":{"keys":["github"]}}"#
+        case "/v1/secret/metadata/prod":
+            body = #"{"data":{"keys":["stripe"]}}"#
+        default:
+            body = #"{"errors":["unexpected path \#(path)"]}"#
+        }
+
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
