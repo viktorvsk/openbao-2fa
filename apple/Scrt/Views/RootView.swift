@@ -1,7 +1,11 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct RootView: View {
     @Bindable var store: VaultStore
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -17,6 +21,17 @@ struct RootView: View {
             }
         }
         .animation(.snappy, value: store.toast)
+        .onChange(of: scenePhase) { _, newPhase in
+            store.handleScenePhaseChange(newPhase)
+        }
+        #if canImport(UIKit)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            store.handleAppBecameActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            store.handleAppBecameActive()
+        }
+        #endif
     }
 
     @ViewBuilder

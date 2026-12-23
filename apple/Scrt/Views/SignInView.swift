@@ -180,11 +180,19 @@ struct SignInView: View {
                     .buttonBorderShape(.roundedRectangle(radius: 14))
                 }
 
-                Button("Cancel", role: .cancel) {
-                    store.cancelTelegramLogin()
+                HStack(spacing: 24) {
+                    Button("Check Now") {
+                        store.checkTelegramApprovalNow()
+                    }
+                    .font(.subheadline.weight(.medium))
+
+                    Button("Cancel", role: .cancel) {
+                        store.cancelTelegramLogin()
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .padding(.top, 4)
             }
         }
     }

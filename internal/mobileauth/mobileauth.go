@@ -23,7 +23,7 @@ import (
 
 const (
 	defaultChallengeTTL = 2 * time.Minute
-	defaultPollTimeout  = 25 * time.Second
+	defaultPollTimeout  = 8 * time.Second
 	defaultTokenTTL     = "720h" // 30 days
 	defaultWrapTTL      = "120s"
 	maxPending          = 20
@@ -400,24 +400,33 @@ func (m *Manager) handlePoll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "invalid poll secret")
 		return
 	}
+	// Fast path: if already decided, respond immediately without waiting.
+	alreadyDecided := ch.state != statePending
 	doneCh := ch.doneCh
 	expiresAt := ch.expiresAt
 	m.mu.Unlock()
 
-	waitDur := m.cfg.PollTimeout
-	if rem := time.Until(expiresAt); rem < waitDur {
-		waitDur = rem
-	}
-	if waitDur > 0 {
-		timer := time.NewTimer(waitDur)
-		select {
-		case <-doneCh:
-			timer.Stop()
-		case <-timer.C:
-		case <-r.Context().Done():
-			timer.Stop()
-			return
+	if !alreadyDecided {
+		waitDur := m.cfg.PollTimeout
+		if rem := time.Until(expiresAt); rem < waitDur {
+			waitDur = rem
 		}
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-doneCh:
+				timer.Stop()
+			case <-timer.C:
+			case <-r.Context().Done():
+				timer.Stop()
+				return
+			}
+		}
+	}
+
+	// Never deliver or mutate state if the client's socket already closed.
+	if r.Context().Err() != nil {
+		return
 	}
 
 	m.mu.Lock()
@@ -431,17 +440,21 @@ func (m *Manager) handlePoll(w http.ResponseWriter, r *http.Request) {
 
 	switch ch.state {
 	case stateApproved:
-		wrapTok := ch.wrapToken
-		wrapTTL := ch.wrapTTL
-		delete(m.challenges, reqBody.ChallengeID)
+		// Keep the approved challenge idempotently claimable by the same poll_secret until
+		// expiresAt (2m). If a mobile app's backgrounded socket dropped the first response,
+		// returning to foreground and re-polling safely retrieves the same OpenBao single-use
+		// wrap_token (OpenBao enforces num_uses=1 on /v1/sys/wrapping/unwrap).
+		m.logger.Info("delivered approved wrap token to mobile poller",
+			"device", ch.deviceName,
+			"verify_code", ch.verifyCode,
+		)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":     "approved",
-			"wrap_token": wrapTok,
-			"wrap_ttl":   wrapTTL,
+			"wrap_token": ch.wrapToken,
+			"wrap_ttl":   ch.wrapTTL,
 			"token_ttl":  m.cfg.TokenTTL,
 		})
 	case stateDenied:
-		delete(m.challenges, reqBody.ChallengeID)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "denied"})
 	default:
 		rem := int(time.Until(ch.expiresAt).Seconds())

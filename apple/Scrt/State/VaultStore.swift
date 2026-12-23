@@ -63,6 +63,7 @@ final class VaultStore {
     private var telegramPollTask: Task<Void, Never>?
     private var pendingTelegramExpiresAt: Date?
     private var pendingTelegramServerURL: String?
+    private var isCompletingTelegramLogin: Bool = false
     private var toastTask: Task<Void, Never>?
     private var pendingDeepLinkWrap: (server: String?, wrapToken: String)?
 
@@ -167,24 +168,33 @@ final class VaultStore {
                 activeToken = nil
                 screenState = .biometricLock
             }
-            // Pause the active long-poll socket while backgrounded (keeping the pending
-            // challenge intact) so iOS never surfaces a spurious "network connection was lost"
-            // error when switching to Telegram to approve.
-            if pendingTelegramLogin != nil {
+            // Cancel the in-flight TCP poll cleanly on backgrounding (keeping the pending
+            // challenge intact) so iOS never surfaces a stale socket drop error.
+            if pendingTelegramLogin != nil && !isCompletingTelegramLogin {
                 telegramPollTask?.cancel()
                 telegramPollTask = nil
             }
 
         case .active:
-            // Immediately resume polling when returning from Telegram so an approved login
-            // finishes within ~100ms without errors.
-            if let pending = pendingTelegramLogin {
-                resumeTelegramPolling(for: pending)
-            }
+            handleAppBecameActive()
 
         default:
             break
         }
+    }
+
+    func handleAppBecameActive() {
+        activeScenePhase = .active
+        if let pending = pendingTelegramLogin, !isCompletingTelegramLogin {
+            resumeTelegramPolling(for: pending)
+        }
+    }
+
+    /// Immediately fires a fresh poll for the pending Telegram login (called on foreground
+    /// resume or manual tap if the user wants to re-check right away).
+    func checkTelegramApprovalNow() {
+        guard let pending = pendingTelegramLogin, !isCompletingTelegramLogin else { return }
+        resumeTelegramPolling(for: pending)
     }
 
     func lockNow() {
@@ -345,11 +355,13 @@ final class VaultStore {
         pendingTelegramLogin = nil
         pendingTelegramExpiresAt = nil
         pendingTelegramServerURL = nil
+        isCompletingTelegramLogin = false
         isWaitingForTelegram = false
         telegramLoginStatusMessage = nil
     }
 
     private func resumeTelegramPolling(for start: TelegramLoginStart) {
+        if isCompletingTelegramLogin { return }
         if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
             cancelTelegramLogin()
             errorBanner = "Login request expired. Try again."
@@ -373,8 +385,6 @@ final class VaultStore {
     }
 
     private func pollTelegramLoop(client: OpenBaoClient, start: TelegramLoginStart) async {
-        var consecutiveErrors = 0
-
         while !Task.isCancelled {
             if let expiresAt = pendingTelegramExpiresAt, Date() >= expiresAt {
                 cancelTelegramLogin()
@@ -388,20 +398,26 @@ final class VaultStore {
                     pollSecret: start.pollSecret
                 )
                 if Task.isCancelled { return }
-                consecutiveErrors = 0
 
                 switch poll.status {
                 case "approved":
+                    guard !isCompletingTelegramLogin else { return }
                     guard let wrapToken = poll.wrapToken, !wrapToken.isEmpty else {
                         cancelTelegramLogin()
                         errorBanner = "Approval succeeded without a token."
                         return
                     }
+                    isCompletingTelegramLogin = true
                     telegramLoginStatusMessage = "Signing in..."
-                    let clientToken = try await client.unwrapClientToken(wrapToken: wrapToken)
-                    cancelTelegramLogin()
-                    try await finishSignIn(token: clientToken, client: client)
-                    showToast("Signed in", systemImage: "checkmark.shield.fill")
+                    do {
+                        let clientToken = try await client.unwrapClientToken(wrapToken: wrapToken)
+                        cancelTelegramLogin()
+                        try await finishSignIn(token: clientToken, client: client)
+                        showToast("Signed in", systemImage: "checkmark.shield.fill")
+                    } catch {
+                        cancelTelegramLogin()
+                        errorBanner = error.localizedDescription
+                    }
                     return
 
                 case "denied":
@@ -419,28 +435,16 @@ final class VaultStore {
                 }
             } catch VaultError.transientNetwork {
                 if Task.isCancelled { return }
-                // Normal when switching to Telegram and returning; silently retry once foregrounded.
-                if activeScenePhase != .active {
-                    return
-                }
-                consecutiveErrors += 1
-                if consecutiveErrors > 8 {
-                    cancelTelegramLogin()
-                    errorBanner = "Could not reach server. Try again."
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(700))
+                // Keep polling across transient drops (switching to Telegram and returning).
+                try? await Task.sleep(for: .milliseconds(800))
                 continue
             } catch is CancellationError {
                 return
             } catch {
                 if Task.isCancelled { return }
-                if activeScenePhase != .active {
-                    return
-                }
-                cancelTelegramLogin()
-                errorBanner = error.localizedDescription
-                return
+                // Retry briefly rather than silently abandoning the loop.
+                try? await Task.sleep(for: .seconds(1))
+                continue
             }
         }
     }

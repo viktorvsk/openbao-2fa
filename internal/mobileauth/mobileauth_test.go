@@ -97,12 +97,13 @@ func TestMobileLoginApproveFlow(t *testing.T) {
 		t.Fatalf("unexpected poll response: %+v", pollResp)
 	}
 
-	// 3. Re-polling the consumed challenge must return expired (single-claim).
+	// 3. Re-polling with the same valid poll_secret remains idempotent until expiry
+	// (prevents mobile background socket drops from losing an approved single-use wrap_token).
 	pollReq2 := httptest.NewRequest(http.MethodPost, "/auth/telegram/poll", bytes.NewReader(pollBody))
 	pollRec2 := httptest.NewRecorder()
 	mux.ServeHTTP(pollRec2, pollReq2)
-	if !strings.Contains(pollRec2.Body.String(), `"expired"`) {
-		t.Fatalf("expected consumed challenge to expire, got %s", pollRec2.Body.String())
+	if !strings.Contains(pollRec2.Body.String(), `"hvs.wrap.test123"`) {
+		t.Fatalf("expected idempotent poll to still return wrap_token until expiry, got %s", pollRec2.Body.String())
 	}
 }
 
